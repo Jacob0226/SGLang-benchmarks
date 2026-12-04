@@ -17,6 +17,7 @@
 #
 # MTP acceptance is simulated at the golden AL in golden_al/glm5.3flash_mtp.yaml
 # by default, so a run-to-run difference is the system's, not the drafter's.
+# MTP depth is per concurrency (see conc_defaults); --mtp-steps pins one depth.
 #
 #   ./ix_agentx_glm53flash.sh                      # TP4, conc 1 4 8 16 32 64
 #   ./ix_agentx_glm53flash.sh --smoke --conc 4     # plumbing check, ~20 min
@@ -35,7 +36,7 @@
 #   ./ix_agentx_glm53flash.sh --dry-run            # print the env and exit
 set -uo pipefail
 
-usage() { sed -n '2,35p' "$0"; exit 1; }
+usage() { sed -n '2,36p' "$0"; exit 1; }
 
 # Tear down only the server this sweep started. A bare
 # `pkill -f sglang.launch_server` also kills a second sweep running on the
@@ -101,9 +102,8 @@ PORT_BASE=28900
 # clobbering a value the caller passed on the command line.
 MEM_FRACTION_STATIC=""
 CHUNKED_PREFILL_SIZE=""
-# steps 5 / 6 draft tokens is what the local fixed-length TP4 MTP run used and
-# is the deepest EAGLE ladder GLM-5.3-Flash's single nextn head sustains here.
-MTP_STEPS=5
+# Empty takes the per-concurrency depth in the platform block.
+MTP_STEPS=""
 SPEC_DECODING=mtp
 ACC_MODE=golden
 GOLDEN_AL=""
@@ -175,6 +175,8 @@ USER_CHUNK="$CHUNKED_PREFILL_SIZE"
 USER_MAMBA_RATIO="$MAMBA_FULL_MEMORY_RATIO"
 USER_MAMBA_SLOTS="$MAX_MAMBA_CACHE_SIZE"
 USER_HICACHE="$HICACHE_SIZE"
+USER_MTP_STEPS="$MTP_STEPS"
+USER_GOLDEN_AL="$GOLDEN_AL"
 case "$REPLAYSSM_MODE" in
     "") USER_REPLAYSSM="" ;;
     on) USER_REPLAYSSM=1 ;;
@@ -283,8 +285,11 @@ case "$PLATFORM" in
         #   total/GPU 88,669 -> 93,074 (+5.0%)  KV 7.21M -> 9.68M tokens
         #   prefix hit 95.2% -> 95.0%  queue non-empty 15% -> 2% of steps
         # Decode cycles at matched batch sizes were equal or faster throughout.
+        # steps 5 / 6 draft tokens is what the local fixed-length TP4 MTP run used and
+        # is the deepest EAGLE ladder GLM-5.3-Flash's single nextn head sustains here.
         conc_defaults() {
             local c="$1"
+            MTP_STEPS="${USER_MTP_STEPS:-5}"
             MEM_FRACTION_STATIC="${USER_MEM_FRACTION:-0.75}"
             if [ "$c" -ge 32 ]; then
                 CHUNKED_PREFILL_SIZE="${USER_CHUNK:-16384}"
@@ -364,8 +369,17 @@ case "$PLATFORM" in
         # KV pool fell from 23.8M to 20.8M tokens, still 3x B200's. Those runs
         # also carried the decode kernel changes in glm53-1108-agentic-opt;
         # without ReplaySSM those alone moved quick-mode P90 by -2% to +1%.
+        #
+        # MTP3 at conc 1, MTP5 elsewhere. 3600 s, golden AL, 1203 image,
+        # monokernel, P90 interactivity / total tok/s/GPU at conc 1:
+        #   MTP3 475.0 / 7,037   MTP5 436.6 / 6,680
         conc_defaults() {
             local c="$1"
+            if [ "$c" -eq 1 ]; then
+                MTP_STEPS="${USER_MTP_STEPS:-3}"
+            else
+                MTP_STEPS="${USER_MTP_STEPS:-5}"
+            fi
             MEM_FRACTION_STATIC="${USER_MEM_FRACTION:-0.85}"
             CHUNKED_PREFILL_SIZE="${USER_CHUNK:-16384}"
             if [ "$c" -ge 64 ]; then
@@ -455,27 +469,40 @@ fi
 
 [ "$SPEC_DECODING" = none ] && ACC_MODE=real
 case "$ACC_MODE" in
-    real) GOLDEN_AL="" ;;
-    golden)
-        # The default is InferenceX's committed GLM-5.3-Flash curve (MTP3 3.00,
-        # MTP5 3.60), the values its harness injects. --golden-al still
-        # overrides it, e.g. 3.56 / 2.99 to reproduce a pre-12/04 local point.
-        if [ -z "$GOLDEN_AL" ]; then
-            GOLDEN_AL=$(python3 - "$GOLDEN_CURVE" "$MTP_STEPS" <<'EOF'
+    real|golden) ;;
+    *) echo "ERROR: --acc must be 'real' or 'golden', got '$ACC_MODE'" >&2; exit 1 ;;
+esac
+if [ "$ACC_MODE" = golden ] && [ -n "$USER_GOLDEN_AL" ] && [ -z "$USER_MTP_STEPS" ]; then
+    echo "ERROR: --golden-al holds for one MTP depth, and the depth is per concurrency;" >&2
+    echo "       pass --mtp-steps with it." >&2
+    exit 1
+fi
+
+# MTP depth and golden AL, resolved per concurrency after conc_defaults.
+resolve_mtp() {
+    export SPEC_NUM_STEPS="$MTP_STEPS" SPEC_NUM_DRAFT_TOKENS=$((MTP_STEPS + 1))
+    GOLDEN_AL=""
+    [ "$ACC_MODE" = golden ] || return 0
+    # The default is InferenceX's committed GLM-5.3-Flash curve (MTP3 3.00,
+    # MTP5 3.60), the values its harness injects. --golden-al still
+    # overrides it, e.g. 3.56 / 2.99 to reproduce a pre-12/04 local point.
+    GOLDEN_AL="$USER_GOLDEN_AL"
+    if [ -z "$GOLDEN_AL" ]; then
+        GOLDEN_AL=$(python3 - "$GOLDEN_CURVE" "$MTP_STEPS" <<'EOF'
 import sys, yaml
 [(model, modes)] = yaml.safe_load(open(sys.argv[1])).items()
 print(modes["thinking_on"][int(sys.argv[2])])
 EOF
-            ) || GOLDEN_AL=""
-        fi
-        [ -n "$GOLDEN_AL" ] || {
-            echo "ERROR: no golden AL for MTP steps $MTP_STEPS in $GOLDEN_CURVE." >&2
-            echo "       Measure it with speedbench_glm53flash_b200_sglang.sh --mtp-list $MTP_STEPS," >&2
-            echo "       or pass --golden-al <AL> / --acc real." >&2
-            exit 1
-        } ;;
-    *) echo "ERROR: --acc must be 'real' or 'golden', got '$ACC_MODE'" >&2; exit 1 ;;
-esac
+        ) || GOLDEN_AL=""
+    fi
+    [ -n "$GOLDEN_AL" ] || {
+        echo "ERROR: no golden AL for MTP steps $MTP_STEPS in $GOLDEN_CURVE." >&2
+        echo "       Measure it with speedbench_glm53flash_b200_sglang.sh --mtp-list $MTP_STEPS," >&2
+        echo "       or pass --golden-al <AL> / --acc real." >&2
+        exit 1
+    }
+    export GOLDEN_AL
+}
 
 # ---- InferenceX CI environment ------------------------------------------
 # runtime_settings.sh owns the AIPERF_*/AGENTIC_* defaults that build_replay_cmd
@@ -514,9 +541,7 @@ export ENABLE_AGENTX_POWER="$ENABLE_POWER"
 export AIPERF_EXPERIMENTAL_FAST=0
 export GPU_MONITOR_INTERVAL=1
 export MEM_FRACTION_STATIC CHUNKED_PREFILL_SIZE
-export SPEC_NUM_STEPS="$MTP_STEPS" SPEC_NUM_DRAFT_TOKENS=$((MTP_STEPS + 1))
 export ACC_MODE
-[ -n "$GOLDEN_AL" ] && export GOLDEN_AL
 [ -n "$MAMBA_FULL_MEMORY_RATIO" ] && export MAMBA_FULL_MEMORY_RATIO
 [ -n "$MAX_MAMBA_CACHE_SIZE" ] && export MAX_MAMBA_CACHE_SIZE
 [ -n "$CUDA_GRAPH_MAX_BS_CAP" ] && export CUDA_GRAPH_MAX_BS_CAP
@@ -602,23 +627,13 @@ mkdir -p "$AIPERF_RUNTIME_DIR" "$HF_HUB_CACHE"
 for kv in "${EXTRA_ENV[@]:-}"; do [ -n "$kv" ] && export "${kv?}"; done
 
 # ---- run-length modes ----------------------------------------------------
-[ -n "$TAG" ] || TAG="TP${TP}_EP${EP}-mtp${MTP_STEPS}"
-[ "$SPEC_DECODING" = "none" ] && TAG="TP${TP}_EP${EP}-nospec"
-# Golden and real points must not share a directory, or the skip-if-done
-# check below would hand back the other mode's result.
-[ "$ACC_MODE" = golden ] && TAG="${TAG}-golden${GOLDEN_AL}"
-# A point that already has a result is skipped, so a backend A/B under the
-# default tag would silently reuse the TileLang numbers.
-if [ -n "$DSA_BACKEND" ] && [ "$DSA_BACKEND" != "tilelang" ]; then
-    TAG="${TAG}-dsa-${DSA_BACKEND}"
-fi
-[ "$DCP" -gt 1 ] && TAG="${TAG}-dcp${DCP}"
+TAG_SUFFIX=""
 if [ "$FAST" = "1" ]; then
     # 1 warmup request per lane leaves the prefix caches nearly empty, which is
     # exactly what an agentic run is supposed to exercise. Useful only to prove
     # the pipe works end to end.
     export AIPERF_EXPERIMENTAL_FAST=1
-    TAG="${TAG}-fast"
+    TAG_SUFFIX="${TAG_SUFFIX}-fast"
 fi
 if [ "$QUICK" = "1" ]; then
     # Half warmup, 10-minute window: conc 16 lands in ~30 min instead of ~100.
@@ -627,48 +642,74 @@ if [ "$QUICK" = "1" ]; then
     export AIPERF_WARMUP_REQUESTS_PER_LANE=5
     export AIPERF_UNSAFE_OVERRIDE=true
     DURATION=600
-    TAG="${TAG}-quick"
+    TAG_SUFFIX="${TAG_SUFFIX}-quick"
 fi
 if [ "$SMOKE" = "1" ]; then
     export AIPERF_WARMUP_REQUESTS_PER_LANE=1
     export AIPERF_UNSAFE_OVERRIDE=true
     DURATION=300
-    TAG="${TAG}-smoke"
+    TAG_SUFFIX="${TAG_SUFFIX}-smoke"
 fi
 export DURATION
 
 # ---- result layout (GLM.sh's convention) ---------------------------------
 MODEL_NAME="$(basename "$(dirname "$MODEL_PATH")")_$(basename "$MODEL_PATH")"
 DOCKER_FILENAME="$(echo "$DOCKER" | sed 's/\//_/g; s/:/-/g')"
-ROOT="$BENCH_HOME/results/$MODEL_NAME/$DOCKER_FILENAME/bench-Agentic-$TAG"
-mkdir -p "$ROOT"
-SWEEP_LOG="$ROOT/sweep.log"
+USER_TAG="$TAG"
+LOGGED_ROOTS=""
+# The tag names the MTP depth and golden AL, which are per concurrency, so each
+# point resolves its own result root; the header goes to each root once.
+resolve_root() {
+    TAG="${USER_TAG:-TP${TP}_EP${EP}-mtp${MTP_STEPS}}"
+    [ "$SPEC_DECODING" = "none" ] && TAG="TP${TP}_EP${EP}-nospec"
+    # Golden and real points must not share a directory, or the skip-if-done
+    # check below would hand back the other mode's result.
+    [ "$ACC_MODE" = golden ] && TAG="${TAG}-golden${GOLDEN_AL}"
+    # A point that already has a result is skipped, so a backend A/B under the
+    # default tag would silently reuse the TileLang numbers.
+    if [ -n "$DSA_BACKEND" ] && [ "$DSA_BACKEND" != "tilelang" ]; then
+        TAG="${TAG}-dsa-${DSA_BACKEND}"
+    fi
+    [ "$DCP" -gt 1 ] && TAG="${TAG}-dcp${DCP}"
+    TAG="${TAG}${TAG_SUFFIX}"
+    ROOT="$BENCH_HOME/results/$MODEL_NAME/$DOCKER_FILENAME/bench-Agentic-$TAG"
+    mkdir -p "$ROOT"
+    SWEEP_LOG="$ROOT/sweep.log"
+    case " $LOGGED_ROOTS " in *" $ROOT "*) return 0 ;; esac
+    LOGGED_ROOTS="$LOGGED_ROOTS $ROOT"
+    {
+        echo "=== $(date -Is) GLM-5.3-Flash AgentX platform=$PLATFORM model=$MODEL_ID ==="
+        echo "tag=$TAG tp=$TP ep=$EP dcp=$DCP spec=$SPEC_DECODING steps=$MTP_STEPS acc=$ACC_MODE${GOLDEN_AL:+($GOLDEN_AL)} dsa=${DSA_BACKEND:-recipe}"
+        echo "mem_fraction=${USER_MEM_FRACTION:-per-conc} chunked_prefill=${USER_CHUNK:-per-conc} context=${CONTEXT_LENGTH:-native-1M}"
+        echo "hicache_size=${USER_HICACHE:-per-conc} hicache_io=${HICACHE_IO:-kernel} mamba_ratio=${USER_MAMBA_RATIO:-per-conc} replayssm=${REPLAYSSM_MODE:-per-conc}"
+        echo "duration=$DURATION conc=($CONC_LIST) gpus=${!VISIBLE_VAR:-all}"
+        echo "ix=$IX@$(git -C "$IX" rev-parse --short HEAD 2>/dev/null) image=$DOCKER"
+        echo "root=$ROOT"
+        echo "numa_balancing=$(numa_balancing_state)"
+    } | tee -a "$SWEEP_LOG"
+}
 
-{
-    echo "=== $(date -Is) GLM-5.3-Flash AgentX platform=$PLATFORM model=$MODEL_ID ==="
-    echo "tag=$TAG tp=$TP ep=$EP dcp=$DCP spec=$SPEC_DECODING steps=$MTP_STEPS acc=$ACC_MODE${GOLDEN_AL:+($GOLDEN_AL)} dsa=${DSA_BACKEND:-recipe}"
-    echo "mem_fraction=${USER_MEM_FRACTION:-per-conc} chunked_prefill=${USER_CHUNK:-per-conc} context=${CONTEXT_LENGTH:-native-1M}"
-    echo "hicache_size=${USER_HICACHE:-per-conc} hicache_io=${HICACHE_IO:-kernel} mamba_ratio=${USER_MAMBA_RATIO:-per-conc} replayssm=${REPLAYSSM_MODE:-per-conc}"
-    echo "duration=$DURATION conc=($CONC_LIST) gpus=${!VISIBLE_VAR:-all}"
-    echo "ix=$IX@$(git -C "$IX" rev-parse --short HEAD 2>/dev/null) image=$DOCKER"
-    echo "root=$ROOT"
-    echo "numa_balancing=$(numa_balancing_state)"
-} | tee -a "$SWEEP_LOG"
+# The NUMA step below logs into the first point's root.
+set -- $CONC_LIST
+conc_defaults "$1"
+resolve_mtp
+resolve_root
 
 if [ "$DRY_RUN" = "1" ]; then
     # The per-concurrency resolvers live inside the sweep loop, so a dry run
     # has to walk the same list or it prints nothing useful.
     echo "--- resolved per concurrency ---"
-    printf '%6s %14s %8s %12s %12s %10s %10s %10s\n' conc mem_fraction chunk mamba_ratio mamba_slots kv hicache replayssm
+    printf '%6s %5s %8s %14s %8s %12s %12s %10s %10s %10s\n' conc mtp golden mem_fraction chunk mamba_ratio mamba_slots kv hicache replayssm
     for CONC in $CONC_LIST; do
         conc_defaults "$CONC"
+        resolve_mtp
         resolve_replayssm
         export CONC MEM_FRACTION_STATIC CHUNKED_PREFILL_SIZE MAX_MAMBA_CACHE_SIZE
         [ -n "$MAMBA_FULL_MEMORY_RATIO" ] && export MAMBA_FULL_MEMORY_RATIO
         resolve_kv_tier
-        printf '%6s %14s %8s %12s %12s %10s %10s %10s\n' "$CONC" "$MEM_FRACTION_STATIC" \
-            "$CHUNKED_PREFILL_SIZE" "${MAMBA_FULL_MEMORY_RATIO:-default}" "${MAX_MAMBA_CACHE_SIZE:-ratio}" \
-            "$KV_OFFLOADING" "$HICACHE_SIZE" "$REPLAYSSM"
+        printf '%6s %5s %8s %14s %8s %12s %12s %10s %10s %10s\n' "$CONC" "$MTP_STEPS" "${GOLDEN_AL:-real}" \
+            "$MEM_FRACTION_STATIC" "$CHUNKED_PREFILL_SIZE" "${MAMBA_FULL_MEMORY_RATIO:-default}" \
+            "${MAX_MAMBA_CACHE_SIZE:-ratio}" "$KV_OFFLOADING" "$HICACHE_SIZE" "$REPLAYSSM"
     done
     echo
     echo "--- recipe env (dry run, last concurrency) ---"
@@ -703,6 +744,8 @@ fi
 for CONC in $CONC_LIST; do
     export CONC
     conc_defaults "$CONC"
+    resolve_mtp
+    resolve_root
     resolve_replayssm
     export MEM_FRACTION_STATIC CHUNKED_PREFILL_SIZE MAX_MAMBA_CACHE_SIZE
     [ -n "$MAMBA_FULL_MEMORY_RATIO" ] && export MAMBA_FULL_MEMORY_RATIO
@@ -752,4 +795,6 @@ for CONC in $CONC_LIST; do
     sleep 30
 done
 
-echo "=== $(date -Is) sweep done: $ROOT ===" | tee -a "$SWEEP_LOG"
+for root in $LOGGED_ROOTS; do
+    echo "=== $(date -Is) sweep done: $root ===" | tee -a "$root/sweep.log"
+done
