@@ -457,9 +457,9 @@ fi
 case "$ACC_MODE" in
     real) GOLDEN_AL="" ;;
     golden)
-        # InferenceX has no GLM-5.3-Flash curve, so the default is the local
-        # SPEED-Bench measurement (speedbench_glm53flash_b200_sglang.sh).
-        # --golden-al still overrides it.
+        # The default is InferenceX's committed GLM-5.3-Flash curve (MTP3 3.00,
+        # MTP5 3.60), the values its harness injects. --golden-al still
+        # overrides it, e.g. 3.56 / 2.99 to reproduce a pre-12/04 local point.
         if [ -z "$GOLDEN_AL" ]; then
             GOLDEN_AL=$(python3 - "$GOLDEN_CURVE" "$MTP_STEPS" <<'EOF'
 import sys, yaml
