@@ -226,11 +226,12 @@ export SGLANG_TIMEOUT_KEEP_ALIVE=900
 # --mem-fraction-static sizes. On ROCm it is budgeted as this fraction of free
 # HBM (and capped at aiter's 2 GiB); 0.04 is what the GLM-5.2 MI355X lane runs.
 export SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION="${SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION:-0.04}"
-# The image bakes in INT8 quick-reduce, so a dedicated knob is needed to
-# override it (as in BenchFixedLength/GLM.sh). Conc 64, two runs each: INT4 vs
-# INT8 out/GPU 547 vs 541, interactivity P90 49.4 vs 47.5; GSM8K 96.82%.
-export ROCM_QUICK_REDUCE_QUANTIZATION="${QUICK_REDUCE_QUANT:-INT4}"
-export AITER_QUICK_REDUCE_QUANTIZATION="${QUICK_REDUCE_QUANT:-INT4}"
+# The image bakes in INT8 quick-reduce. InferenceX MODELS.md forbids integer
+# quantized all-reduce on new models (including GLM-5.3-Flash), and for SGLang
+# ROCm requires an explicit NONE (unset/0 is not enough). QUICK_REDUCE_QUANT
+# remains an escape hatch for local A/B only.
+export ROCM_QUICK_REDUCE_QUANTIZATION="${QUICK_REDUCE_QUANT:-NONE}"
+export AITER_QUICK_REDUCE_QUANTIZATION="${QUICK_REDUCE_QUANT:-NONE}"
 
 # aiter's JIT baton records the builder's pid in the lock file and only breaks
 # the lock when that pid is gone. A server killed mid-build leaves the lock
