@@ -4,19 +4,43 @@
 # front of the 8 DP ranks. Started by ix_agentx_dsv41flash.sh --framework sglang inside the SGLang container; it
 # writes $RESULT_DIR/READY once the router is healthy and stays up until the driver stops it.
 #
-# Stack (setup_sglang_stack.sh builds it in /sgl-workspace):
-#   sglang_dsv41  = sgl-project/sglang main 38fe63b188 + the DSV4.1 PRs (#51266-#53528; 8 of the 10 are in main
-#                   since 12-08), #54844 (MegaMoEv2 fused routes) and #56082 (shared expert in MegaMoEv2),
-#                   + patches/0001 (K1 HIP mega_mhc, K2 fused attention + wo_a), 0002 (K3, off), 0003 (static
-#                   EPLB inside the ROCm router gate, off unless EPLB=1)
-#   aiter_86f6e   = ROCm/aiter 86f6e5161, pydeps_fly055 = flydsl 0.5.5, pydeps_router_rdr = kk's router wheel
+# ---- Environment (as of 2026-12-09; setup_sglang_stack.sh rebuilds it in /sgl-workspace) ---------------------------
+# Image:   rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261202
+#          (sha256:9e8f3e796f74a82df24565fd7ae7a85219664a2fd06ed397fa02d96f8d6de674; ROCm 10.0.0, torch 2.11.0+rocm10.0.0,
+#          triton 3.8.0+git669b31ac). The image's own sglang / aiter / flydsl are NOT used: PYTHONPATH below puts
+#          the trees from STACK_TAR (/shared_nfs/jacchang/dsv41_1125/stack_pkg/stack.tar) in front of them.
+# Aiter:   ROCm/aiter main 86f6e5161 (2026-12-04), /sgl-workspace/aiter_86f6e, with one local change: the
+#          pa_mqa_logits_fp4_prefill compile cache is @functools.cache instead of @lru_cache(maxsize=32)
+#          (patches/aiter/0001-pa-mqa-logits-fp4-prefill-unbounded-cache.patch, already applied inside stack.tar).
+#          The image's aiter is 581579ab5 (11-07), which lacks the DSV4.1 kernels (#8878 shared_in, #9076, #8975, ...).
+# FlyDSL:  0.5.5 (flydsl-0.5.5-cp312-cp312-manylinux_2_27_x86_64.whl, pip --target /sgl-workspace/pydeps_fly055);
+#          the image has 0.4.2. A cold start compiles for ~25 min; later starts reuse ~/.flydsl.
+# MORI:    the image's /sgl-workspace/mori, f39fa765 (2026-10-12).
+# SGLang:  /sgl-workspace/sglang_dsv41 = sglang_56082 + patches/*.patch, where sglang_56082 (6d8d0af8e1) is
+#          sgl-project/sglang main 1cc128b59b (2026-12-02, already has #51265 #51269 #52769) plus, in merge order:
+#            #51266 #51267 #51268 #52770 #53023   DSV4.1 DP / MoE / indexer (merged into main since)
+#            #53528 #52771                         DSV4.1 (open)
+#            e2b83bf337                            fix: _shortest_prefill_work is an instance method since #53192
+#            #54844                                MegaMoEv2 fused routes for DSV4.1 (open)
+#            #56082 (6d8d0af8e1)                   shared expert into MegaMoEv2 fused routes, shared_in (open)
+#          patches/0001  K1 HIP mega_mhc + K2 fused attention + wo_a   (on: SGLANG_HIP_DSV41_MEGA_MHC_HIP,
+#                                                                        SGLANG_HIP_DSV41_FUSED_ATTN_WO_A)
+#          patches/0002  K3 top-k CSR cache                            (off: SGLANG_HIP_DSV41_TOPK_CSR_CACHE=0)
+#          patches/0003  static EPLB inside the ROCm router gate       (off unless EPLB=1)
+# Router:  sglang_router 0.3.2 from kk's tree (request-id / routed_dp_rank routing), /sgl-workspace/pydeps_router_rdr
+#          (wheel /shared_nfs/jacchang/dsv41_1125/kk_router_wheel_rdr/).
+# Mono:    not used (sgl-amd-mono 48b650e is in the image, no --enable-amd-monokernel).
+# Client:  InferenceX benchmark_lib.sh (~/InferenceX bee3405ca), aiperf scenario inferencex-agentx-mvp, golden AL 3.51.
+# Model:   /shared_nfs/models/deepseek-ai/DeepSeek-V4.1-Flash (FP4).
+# Nodes:   crsuse2-m2m-v3-150..153, 8 x MI355X, DEP8, one lane a node.
 #
-# Per-concurrency settings, all measured on 3600 s windows (tok/s/GPU, P90 interactivity), node 150/151, golden AL:
-#   conc  PDI   result                    alternatives
-#    256   48   208,693 / 175.0           PDI32 204,983 / 154.9
-#    384   48   285,732 / 155.2           PDI32 279,961 / 136.5
-#    512   48   359,453 / 142.2 (K1K2)    PDI32 356,300 / 120.2, PDI56 348,829 / 151.0, PDI64 328,200 / 158.3
-#   1024    8   489,125 / 45.1            PDI16 (default before 12-08) 414,221 / 35.6 on the old stack
+# ---- Per-concurrency settings ---------------------------------------------------------------------------------------
+# 3600 s windows, golden AL, tok/s/GPU (result json per_gpu.total_tput_tps) / P90 interactivity:
+#   conc  PDI   result                    alternatives on the same stack
+#    256   48   207,720 / 175.0           PDI32 204,983 / 154.9
+#    384   48   284,349 / 155.2           PDI32 278,608 / 136.5
+#    512   48   357,725 / 142.2 (K1K2)    PDI32 354,725 / 120.2, PDI56 (K1K2) 347,151 / 151.0, PDI64 328,200 / 158.3
+#   1024    8   489,125 / 45.1            not measured on this stack: PDI16 / 32 (old stack PDI16 371,802 / 60.9)
 # Every point schedules like c1024 (decode graphs to bs 128, MegaMoE decode MTPR 1024, no adaptive prefill chunk,
 # no engram host staging): the c512 defaults (PDI32 + adaptive chunk + coalesce delayer) hung 3 runs out of 3.
 set -eo pipefail
@@ -75,7 +99,7 @@ export SGLANG_DSV4_KV_LAYOUT=v41_new SGLANG_DSV4_COMPRESSED_KV_LAYOUT=fp8 SGLANG
 export SGLANG_ENABLE_DP_GATHER_FP8=1 SGLANG_HIP_FP4_INDEXER_OPUS_PREFILL=1 SGLANG_HIP_FP4_INDEXER_ROWGROUP=1
 export SGLANG_HIP_SILU_MXFP8_FLYDSL=1 SGLANG_HIP_DSV41_Q_ROPE_QUANT=1 SGLANG_HIP_DSV41_RADIX_TOPK=1
 export SGLANG_HIP_DSV41_INDEX_K_PAGE8=1 SGLANG_OPT_HIP_FLYDSL_MXFP8=1
-# K1 + K2 (patches/0001): c512 PDI48 359,453 / 142.2 vs 355,554 / 139.9 without, GSM8K 0.901.
+# K1 + K2 (patches/0001): c512 PDI48 357,725 / 142.2 vs 353,917 / 139.9 without, GSM8K 0.901.
 export SGLANG_HIP_DSV41_MEGA_MHC_HIP=${K12:-1} SGLANG_HIP_DSV41_FUSED_ATTN_WO_A=${K12:-1}
 # K3 (patches/0002) is off: no gain (20 min 318,817 vs 317,590) and its only c512 run hung after 23 min.
 export SGLANG_HIP_DSV41_TOPK_CSR_CACHE=0
@@ -92,7 +116,7 @@ export MORI_SHMEM_HEAP_SIZE=${MORI_SHMEM_HEAP_SIZE:-15032385536}
 
 # Static EPLB (EPLB=1): a c512 expert placement with the logical -> physical map applied inside the fused ROCm
 # router gate (patches/0003). Without that patch the map costs ~0.78 ms a verify step in extra kernels, as much as
-# the MoE imbalance it removes (1h c512 PDI32: 354,686 vs 356,300). GSM8K with the patch 0.909.
+# the MoE imbalance it removes (1h c512 PDI32: 353,116 / 117.7 vs 354,725 / 120.2). GSM8K with the patch 0.909.
 OPT_ARGS=()
 if [ "${EPLB:-0}" = 1 ]; then
   export SGLANG_HIP_ROUTER_GATE_STATIC_EPLB=1
