@@ -135,7 +135,7 @@
 #   the in-flight chunked prefill holds one state slot, so the 64th request waits
 #   at "mamba usage: 0.98" and the scheduler decodes the other 63 meanwhile; the
 #   batch peaks at 62-63 and early requests finish before it ever fills.
-#   The value is the Agentic recipe's (recipe_glm53flash_fp4_*_sglang_mtp.sh):
+#   The value is the Agentic recipes' (recipe_glm53flash_*_sglang_mtp.sh):
 #   2 x max(concurrencies), 80 at conc64, 192 at conc128 on MI355X only (the B200
 #   recipe has no conc128 entry), never below 8. MRR also sizes the KDA
 #   intermediate state buffer (MRR x draft tokens, taken from the KV pool), so a
@@ -166,7 +166,7 @@
 #   off. Every concurrency gets its own server, bench mode included.
 #
 # [golden-al] --golden-al pins the accept length to the Agentic golden curve
-#   Same env as Agentic/recipe_glm53flash_fp4_mi355x_sglang_mtp.sh: the verify
+#   Same env as Agentic/recipe_glm53flash_mi355x_sglang_mtp.sh: the verify
 #   outcome is simulated at the AL that golden_al/glm5.3flash_mtp.yaml lists for
 #   the server's MTP steps (3: 2.99, 5: 3.56), so traces line up with the golden
 #   Agentic lines. GOLDEN_AL=<al> pins one value for every server.

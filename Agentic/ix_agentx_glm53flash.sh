@@ -2,7 +2,8 @@
 # InferenceX AgentX sweep for GLM-5.3-Flash FP4 on B200 (NVFP4) or MI355X
 # (Quark MXFP4, or the FP8 checkpoint with --precision fp8) / SGLang, TP4.
 #
-# Runs recipe_glm53flash_fp4_<platform>_sglang_mtp.sh once per concurrency with
+# Runs recipe_glm53flash_fp4_b200_sglang_mtp.sh (B200) or
+# recipe_glm53flash_mi355x_sglang_mtp.sh (MI355X, FP4 or FP8) once per concurrency with
 # the environment the run-sweep workflow would inject, so the client, the
 # corpus, the result schema and the failure gates are InferenceX's rather than
 # ours. Both platforms go through this one driver so that everything except the
@@ -434,7 +435,10 @@ case "$PLATFORM" in
         ;;
     *) echo "ERROR: --platform must be 'b200' or 'mi355x', got '$PLATFORM'" >&2; exit 1 ;;
 esac
-RECIPE="${RECIPE_OVERRIDE:-$HERE/recipe_glm53flash_fp4_${PLATFORM}_sglang_mtp.sh}"
+case "$PLATFORM" in
+    b200)   RECIPE="${RECIPE_OVERRIDE:-$HERE/recipe_glm53flash_fp4_b200_sglang_mtp.sh}" ;;
+    mi355x) RECIPE="${RECIPE_OVERRIDE:-$HERE/recipe_glm53flash_mi355x_sglang_mtp.sh}" ;;
+esac
 
 # ---- preflight -----------------------------------------------------------
 for tool in "$SMI" "$PORT_TOOL"; do

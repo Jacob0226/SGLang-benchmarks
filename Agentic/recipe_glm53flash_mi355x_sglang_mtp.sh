@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# GLM-5.3-Flash Quark MXFP4 AgentX recipe for MI355X / SGLang with the
-# checkpoint's built-in nextn (MTP) head.
+# GLM-5.3-Flash AgentX recipe for MI355X / SGLang with the checkpoint's
+# built-in nextn (MTP) head. One recipe serves both the Quark MXFP4 and the
+# block-FP8 checkpoint: it passes no --quantization, so the checkpoint's
+# quantization_config decides.
 #
 # The MI355X sibling of recipe_glm53flash_fp4_b200_sglang_mtp.sh, kept as a
 # separate file the way upstream keeps glm5.2_fp4_b200_sglang_mtp.sh and
@@ -11,7 +13,6 @@
 #   modelopt_fp4       -> Quark MXFP4, auto-detected from quantization_config
 #   DSA trtllm         -> tilelang
 #   flashinfer_trtllm  -> aiter MoE
-#   fp8_e4m3 KV        -> bfloat16 KV
 # That launch disables radix cache because it is a fixed-length test; here it
 # stays on, since cross-turn prefix reuse is what the agentic scenario measures.
 #
@@ -248,7 +249,8 @@ SGLANG_CMD=(
     --trust-remote-code
     "${PARALLEL_ARGS[@]}"
     # No --quantization: Quark MXFP4 (with its block-FP8 attention and MTP
-    # exceptions) is resolved from the checkpoint's quantization_config.
+    # exceptions) or block FP8 is resolved from the checkpoint's
+    # quantization_config.
     # fp8_e4m3 matches B200. GLM-5.3-Flash needs --dsa-backend triton and an
     # SGLang with the FP8 Triton sparse-MLA gate (glm53-1103-fp8kv-triton);
     # conc 64 vs bfloat16: out/GPU 562 vs 543, interactivity P90 52.8 vs 49.3,
@@ -312,7 +314,7 @@ printf '\n' | tee -a "$RESULT_DIR/sglang_command.txt"
     echo "==================================================================="
 } | tee "$SERVER_LOG"
 
-echo "Starting SGLang server for MI355X (GLM-5.3-Flash MXFP4, TP${TP}/EP${EP_SIZE}, conc=${CONC})..."
+echo "Starting SGLang server for MI355X (GLM-5.3-Flash ${PRECISION:-fp4}, TP${TP}/EP${EP_SIZE}, conc=${CONC})..."
 "${SGLANG_CMD[@]}" >> "$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 echo "Server PID: $SERVER_PID"
