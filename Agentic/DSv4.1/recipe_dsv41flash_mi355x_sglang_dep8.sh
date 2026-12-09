@@ -40,7 +40,8 @@
 #    256   64   208,456 / 188.5           PDI48 207,720 / 175.0, PDI32 204,983 / 154.9
 #    384   64   286,272 / 169.5           PDI48 284,349 / 155.2, PDI32 278,608 / 136.5
 #    512   48   357,725 / 142.2 (K1K2)    PDI32 354,725 / 120.2, PDI56 (K1K2) 347,151 / 151.0, PDI64 328,200 / 158.3
-#   1024    8   489,125 / 45.1            not measured on this stack: PDI16 / 32 (old stack PDI16 371,802 / 60.9)
+#               368,966 / 151.4 (K1K2 + EPLB=1 + shader copies, 12-09)
+#   1024    8   489,125 / 45.1            PDI32 (K1K2) 394,811 / 107.8; PDI16 (K1K2) hung (ROCr blit queue)
 # Every point schedules like c1024 (decode graphs to bs 128, MegaMoE decode MTPR 1024, no adaptive prefill chunk,
 # no engram host staging): the c512 defaults (PDI32 + adaptive chunk + coalesce delayer) hung 3 runs out of 3.
 set -eo pipefail
@@ -77,6 +78,12 @@ export TRITON_HIP_USE_ASYNC_COPY=0 ROCM_QUICK_REDUCE_QUANTIZATION=INT8 AITER_BF1
 export TORCH_BLAS_PREFER_HIPBLASLT=1 HSA_NO_SCRATCH_RECLAIM=0 GPU_MAX_HW_QUEUES=${GPU_MAX_HW_QUEUES:-5}
 # Blit-kernel copies: with the copy engines, HiCache write_back deadlocked DEP8 in 4 of 5 c1024 runs (12-04).
 export HSA_ENABLE_SDMA=${HSA_ENABLE_SDMA:-0}
+# ...and ROCr's own blit queue deadlocks too: 7 hangs on 12-09 (K3, EPLB gate x4, c1024 PDI16, c512) each left a
+# rank in BlitKernel::SubmitLinearCopyCommand or its signal, with 2 packets parked in ROCr's 64-slot copy queue and
+# nothing dispatched. Copies up to this size (KB) run as HIP shader kernels on the calling stream's own queue
+# instead. It lowers the hang rate but does not remove it (EPLB gate c512: 4 of 4 hung without it, 1 of 2
+# with it) and costs nothing: c512 PDI48 K1K2 361,350 / 144.8 with it vs 357,725 / 142.2 without.
+export GPU_FORCE_BLIT_COPY_SIZE=${GPU_FORCE_BLIT_COPY_SIZE:-1048576}
 # Container defaults of the rocm sglang image (listed so the run does not depend on the image)
 export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 SGLANG_DISABLE_CUDNN_CHECK=1 SGLANG_INT4_WEIGHT=0
 export SGLANG_MOE_PADDING=1 SGLANG_ROCM_DISABLE_LINEARQUANT=0 SGLANG_ROCM_FUSED_DECODE_MLA=1 SGLANG_SET_CPU_AFFINITY=1
@@ -117,7 +124,8 @@ export MORI_SHMEM_HEAP_SIZE=${MORI_SHMEM_HEAP_SIZE:-15032385536}
 
 # Static EPLB (EPLB=1): a c512 expert placement with the logical -> physical map applied inside the fused ROCm
 # router gate (patches/0003). Without that patch the map costs ~0.78 ms a verify step in extra kernels, as much as
-# the MoE imbalance it removes (1h c512 PDI32: 353,116 / 117.7 vs 354,725 / 120.2). GSM8K with the patch 0.909.
+# the MoE imbalance it removes (1h c512 PDI32: 353,116 / 117.7 vs 354,725 / 120.2). GSM8K with the patch 0.909;
+# 1h c512 PDI48 368,966 / 151.4 (K1K2 alone 357,725 / 142.2), which needs GPU_FORCE_BLIT_COPY_SIZE above.
 OPT_ARGS=()
 if [ "${EPLB:-0}" = 1 ]; then
   export SGLANG_HIP_ROUTER_GATE_STATIC_EPLB=1
