@@ -35,10 +35,10 @@
 # Nodes:   crsuse2-m2m-v3-150..153, 8 x MI355X, DEP8, one lane a node.
 #
 # ---- Per-concurrency settings ---------------------------------------------------------------------------------------
-# 3600 s windows, golden AL, tok/s/GPU (result json per_gpu.total_tput_tps) / P90 interactivity:
+# 3600 s windows, golden AL, c256 / c384 without K1K2, tok/s/GPU (result json per_gpu.total_tput_tps) / P90 interactivity:
 #   conc  PDI   result                    alternatives on the same stack
-#    256   48   207,720 / 175.0           PDI32 204,983 / 154.9
-#    384   48   284,349 / 155.2           PDI32 278,608 / 136.5
+#    256   64   208,456 / 188.5           PDI48 207,720 / 175.0, PDI32 204,983 / 154.9
+#    384   64   286,272 / 169.5           PDI48 284,349 / 155.2, PDI32 278,608 / 136.5
 #    512   48   357,725 / 142.2 (K1K2)    PDI32 354,725 / 120.2, PDI56 (K1K2) 347,151 / 151.0, PDI64 328,200 / 158.3
 #   1024    8   489,125 / 45.1            not measured on this stack: PDI16 / 32 (old stack PDI16 371,802 / 60.9)
 # Every point schedules like c1024 (decode graphs to bs 128, MegaMoE decode MTPR 1024, no adaptive prefill chunk,
@@ -58,7 +58,8 @@ ROUTER_DIR=${ROUTER_DIR:-$W/pydeps_router_rdr}
 MORI=${MORI:-$W/mori}
 
 case "$CONC" in
-  256|384|512) DEF_PDI=48 ;;
+  256|384) DEF_PDI=64 ;;
+  512) DEF_PDI=48 ;;
   1024) DEF_PDI=8 ;;
   *) DEF_PDI=48; echo "CONC $CONC has no measured PDI; using 48" ;;
 esac

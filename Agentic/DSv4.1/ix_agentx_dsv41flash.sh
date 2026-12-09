@@ -37,7 +37,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 BENCH_HOME=${BENCH_HOME:-$(dirname "$(dirname "$HERE")")}
 MODEL_PATH=${MODEL_PATH:-/shared_nfs/models/deepseek-ai/DeepSeek-V4.1-Flash}
 IX=${IX:-/home/jacchang/InferenceX}
-RUNTIME_ROOT=${RUNTIME_ROOT:-/shared_nfs/jacchang/agentx-runtime-dsv41}
+# One aiperf runtime a node: the client rebuilds its venv every run (see agentx_client.sh).
+RUNTIME_ROOT=${RUNTIME_ROOT:-/shared_nfs/jacchang/agentx-runtime-dsv41-$(hostname -s)}
 SGLANG_IMAGE=${SGLANG_IMAGE:-rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261202}
 SGLANG_CONTAINER=${SGLANG_CONTAINER:-jacchang_dsv41_1203}
 ATOM_IMAGE=${ATOM_IMAGE:-rocm/atom-dev:nightly_202612050750}

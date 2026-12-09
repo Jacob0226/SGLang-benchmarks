@@ -13,7 +13,7 @@ RESULT_DIR=${RESULT_DIR:?RESULT_DIR}
 RESULT_FILENAME=${RESULT_FILENAME:?RESULT_FILENAME}
 DURATION=${DURATION:-3600}
 INFX=${INFX:-/home/jacchang/InferenceX}
-RUNTIME_ROOT=${RUNTIME_ROOT:-/shared_nfs/jacchang/agentx-runtime-dsv41}
+RUNTIME_ROOT=${RUNTIME_ROOT:-/shared_nfs/jacchang/agentx-runtime-dsv41-$(hostname -s)}
 MODEL=deepseek-ai/DeepSeek-V4.1-Flash
 MODEL_PATH=${MODEL_PATH:-/shared_nfs/models/deepseek-ai/DeepSeek-V4.1-Flash}
 export HF_HOME=${HF_HOME:-/shared_nfs/hf_cache} HF_HUB_CACHE=${HF_HUB_CACHE:-${HF_HOME:-/shared_nfs/hf_cache}/hub}
@@ -30,13 +30,13 @@ export AIPERF_HTTP_TCP_USER_TIMEOUT=900000 AIPERF_HTTP_X_SMG_ROUTING_KEY_FROM_CO
 export AIPERF_SERVER_URL=http://localhost:$PORT AIPERF_SERVER_METRICS_URLS=$METRICS_URL
 export AIPERF_REQUIRED_SERVER_METRIC_PREFIX=${METRIC_PREFIX:?METRIC_PREFIX}
 export INFMAX_CONTAINER_WORKSPACE=$INFX AIPERF_PYTHON_VERSION=3.11
-# One runtime a port: install_agentic_deps starts with rm -rf $AIPERF_VENV, so two lanes sharing it break each other.
+# benchmark_lib.sh resets AIPERF_DEPS_READY=0 when sourced, so every run rm -rf's and rebuilds this venv: a runtime
+# shared by two nodes deletes the other node's interpreter mid-run (its result json is then never written).
 export AIPERF_RUNTIME_DIR=$RUNTIME_ROOT/p$PORT AIPERF_VENV=$RUNTIME_ROOT/p$PORT/venv
 export AIPERF_UV_INSTALL_DIR=$AIPERF_RUNTIME_DIR/uv/bin AIPERF_UV_CACHE_DIR=$AIPERF_RUNTIME_DIR/uv-cache
 if [ ! -d "$AIPERF_RUNTIME_DIR/uv" ] && [ -d "$RUNTIME_ROOT/uv" ]; then
   mkdir -p "$AIPERF_RUNTIME_DIR" && cp -al "$RUNTIME_ROOT/uv" "$RUNTIME_ROOT/uv-cache" "$AIPERF_RUNTIME_DIR/" 2>/dev/null || true
 fi
-[ -x "$AIPERF_VENV/bin/aiperf" ] && export AIPERF_DEPS_READY=1
 source "$INFX/benchmarks/benchmark_lib.sh"
 resolve_trace_source
 install_agentic_deps
