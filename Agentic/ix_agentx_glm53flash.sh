@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # InferenceX AgentX sweep for GLM-5.3-Flash FP4 on B200 (NVFP4) or MI355X
-# (Quark MXFP4) / SGLang, TP4.
+# (Quark MXFP4, or the FP8 checkpoint with --precision fp8) / SGLang, TP4.
 #
 # Runs recipe_glm53flash_fp4_<platform>_sglang_mtp.sh once per concurrency with
 # the environment the run-sweep workflow would inject, so the client, the
@@ -34,9 +34,11 @@
 #       --env PYTHONPATH=<dcp branch>/python      # MI355X conc 128 (DCP4)
 #   ./ix_agentx_glm53flash.sh --replayssm off      # ReplaySSM A/B (default is per conc)
 #   ./ix_agentx_glm53flash.sh --dry-run            # print the env and exit
+#   ./ix_agentx_glm53flash.sh --precision fp8      # MI355X, zai-org/GLM-5.3-Flash (block FP8)
+#   ./ix_agentx_glm53flash.sh --recipe <file>      # another recipe on the same env contract
 set -uo pipefail
 
-usage() { sed -n '2,36p' "$0"; exit 1; }
+usage() { sed -n '2,38p' "$0"; exit 1; }
 
 # Tear down only the server this sweep started. A bare
 # `pkill -f sglang.launch_server` also kills a second sweep running on the
@@ -89,6 +91,8 @@ IX="${IX:-/home/jacchang/InferenceX}"
 PLATFORM=""
 DOCKER="${DOCKER:-}"
 CKPT="${CKPT:-}"
+PRECISION_ARG=fp4
+RECIPE_OVERRIDE=""
 
 TAG=""
 TP=4
@@ -133,6 +137,8 @@ while [[ $# -gt 0 ]]; do
         --tag)        TAG="$2"; shift 2 ;;
         --docker)     DOCKER="$2"; shift 2 ;;
         --ckpt)       CKPT="$2"; shift 2 ;;
+        --precision)  PRECISION_ARG="$2"; shift 2 ;;
+        --recipe)     RECIPE_OVERRIDE="$2"; shift 2 ;;
         --tp)         TP="$2"; shift 2 ;;
         --ep)         EP="$2"; shift 2 ;;
         --dcp)        DCP="$2"; shift 2 ;;
@@ -228,6 +234,10 @@ case "$PLATFORM" in
         fi
         if [ "$DCP" -gt 1 ]; then
             echo "ERROR: --dcp is MI355X-only; the B200 recipe has no DCP lane" >&2
+            exit 1
+        fi
+        if [ "$PRECISION_ARG" != fp4 ]; then
+            echo "ERROR: --precision $PRECISION_ARG is MI355X-only; the B200 recipe serves NVFP4" >&2
             exit 1
         fi
         MODEL_ID="nvidia/GLM-5.3-Flash-NVFP4"
@@ -335,8 +345,18 @@ case "$PLATFORM" in
             tilelang|triton|aiter_sparse_mla) ;;
             *) echo "ERROR: --dsa-backend must be tilelang, triton or aiter_sparse_mla, got '$DSA_BACKEND'" >&2; exit 1 ;;
         esac
-        MODEL_ID="amd/GLM-5.3-Flash-Quark-MXFP4"
-        : "${CKPT:=/data/huggingface/hub/amd/GLM-5.3-Flash-Quark-MXFP4}"
+        # fp8 is zai-org's own block-128 FP8 checkpoint (MTP layer FP8, lm_head
+        # BF16), which SGLang resolves from its quantization_config. The
+        # monokernel serves it only with sgl-amd-mono #268 (block-FP8 experts).
+        case "$PRECISION_ARG" in
+            fp4)
+                MODEL_ID="amd/GLM-5.3-Flash-Quark-MXFP4"
+                : "${CKPT:=/data/huggingface/hub/amd/GLM-5.3-Flash-Quark-MXFP4}" ;;
+            fp8)
+                MODEL_ID="zai-org/GLM-5.3-Flash"
+                : "${CKPT:=/data/huggingface/hub/GLM-5.3-Flash}" ;;
+            *) echo "ERROR: --precision must be fp4 or fp8, got '$PRECISION_ARG'" >&2; exit 1 ;;
+        esac
         # rocm-smi, like nvidia-smi, lists every device on the node regardless
         # of the visibility variable: the count sees the whole node, and the
         # reclaim check filters to --gpus itself.
@@ -370,12 +390,13 @@ case "$PLATFORM" in
         # also carried the decode kernel changes in glm53-1108-agentic-opt;
         # without ReplaySSM those alone moved quick-mode P90 by -2% to +1%.
         #
-        # MTP3 at conc 1, MTP5 elsewhere. 3600 s, golden AL, 1203 image,
-        # monokernel, P90 interactivity / total tok/s/GPU at conc 1:
-        #   MTP3 475.0 / 7,037   MTP5 436.6 / 6,680
+        # MTP3 at conc 1 on FP4, MTP5 elsewhere. 3600 s, golden AL, 1203 image,
+        # P90 interactivity / total tok/s/GPU at conc 1:
+        #   FP4 monokernel  MTP3 475.0 / 7,037   MTP5 436.6 / 6,680
+        #   FP8             MTP3 298.1 / 5,499   MTP5 321.3 / 5,540
         conc_defaults() {
             local c="$1"
-            if [ "$c" -eq 1 ]; then
+            if [ "$c" -eq 1 ] && [ "$PRECISION_ARG" = fp4 ]; then
                 MTP_STEPS="${USER_MTP_STEPS:-3}"
             else
                 MTP_STEPS="${USER_MTP_STEPS:-5}"
@@ -413,7 +434,7 @@ case "$PLATFORM" in
         ;;
     *) echo "ERROR: --platform must be 'b200' or 'mi355x', got '$PLATFORM'" >&2; exit 1 ;;
 esac
-RECIPE="$HERE/recipe_glm53flash_fp4_${PLATFORM}_sglang_mtp.sh"
+RECIPE="${RECIPE_OVERRIDE:-$HERE/recipe_glm53flash_fp4_${PLATFORM}_sglang_mtp.sh}"
 
 # ---- preflight -----------------------------------------------------------
 for tool in "$SMI" "$PORT_TOOL"; do
@@ -522,7 +543,7 @@ export MODEL_PATH="$CKPT"
 # look for glm5.3flash_mtp.yaml and fail loudly instead of quietly borrowing
 # GLM-5.3's provisional curve.
 export MODEL_PREFIX=glm5.3flash
-export PRECISION=fp4
+export PRECISION="$PRECISION_ARG"
 export FRAMEWORK=sglang
 export RUNNER_TYPE
 export IMAGE="$DOCKER"
