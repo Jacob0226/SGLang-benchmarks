@@ -17,7 +17,7 @@
 #   ./ix_agentx_dsv41flash.sh --framework atom --conc 512        # ATOM c512 (Mooncake Store 2 x 256 GiB)
 #   ./ix_agentx_dsv41flash.sh --framework vllm --conc 1024       # vLLM c1024
 #   ./ix_agentx_dsv41flash.sh --gate gsm8k                       # SGLang GSM8K 1319 questions, real verification
-#   ./ix_agentx_dsv41flash.sh --conc 512 --eplb                  # + static EPLB (eplb/c512_map_all.pt) in the router gate
+#   ./ix_agentx_dsv41flash.sh --conc 512 --no-eplb               # static EPLB off (default: on at c512 only, see recipe)
 #   ./ix_agentx_dsv41flash.sh --conc 512 --pdi 56                # override the per-conc prefill-decode interval
 #   ./ix_agentx_dsv41flash.sh --conc 512 --no-k12                # K1 + K2 kernels off (A/B)
 #   ./ix_agentx_dsv41flash.sh --conc 512 --env SGLANG_HIP_DSV41_MEGA_MHC=0 --server-arg "--foo 1" --tag my_ab
@@ -28,23 +28,24 @@
 #   ./ix_agentx_dsv41flash.sh --dry-run --conc 512               # print the resolved env and commands, start nothing
 # A 1 h point takes ~1 h 45 min (load + warmup + window). Detach it from the login shell, e.g.
 #   setsid nohup ./ix_agentx_dsv41flash.sh --conc 512 > ~/dsv41_c512.log 2>&1 &
-# Containers: SGLANG_CONTAINER (jacchang_dsv41_1203), ATOM_CONTAINER (jacchang_atom_1208), VLLM_CONTAINER
-# (jacchang_vllm_1204); images override with SGLANG_IMAGE / ATOM_IMAGE / VLLM_IMAGE.
+# Containers: SGLANG_CONTAINER (${USER}_dsv41_1203), ATOM_CONTAINER (${USER}_atom_1208), VLLM_CONTAINER
+# (${USER}_vllm_1204); images override with SGLANG_IMAGE / ATOM_IMAGE / VLLM_IMAGE. IX is an InferenceX checkout
+# at bee3405ca (default ~/InferenceX).
 set -uo pipefail
 
 usage() { sed -n '2,36p' "$0"; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 BENCH_HOME=${BENCH_HOME:-$(dirname "$(dirname "$HERE")")}
 MODEL_PATH=${MODEL_PATH:-/shared_nfs/models/deepseek-ai/DeepSeek-V4.1-Flash}
-IX=${IX:-/home/jacchang/InferenceX}
+IX=${IX:-$HOME/InferenceX}
 # One aiperf runtime a node: the client rebuilds its venv every run (see agentx_client.sh).
-RUNTIME_ROOT=${RUNTIME_ROOT:-/shared_nfs/jacchang/agentx-runtime-dsv41-$(hostname -s)}
+RUNTIME_ROOT=${RUNTIME_ROOT:-/shared_nfs/$USER/agentx-runtime-dsv41-$(hostname -s)}
 SGLANG_IMAGE=${SGLANG_IMAGE:-rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261202}
-SGLANG_CONTAINER=${SGLANG_CONTAINER:-jacchang_dsv41_1203}
+SGLANG_CONTAINER=${SGLANG_CONTAINER:-${USER}_dsv41_1203}
 ATOM_IMAGE=${ATOM_IMAGE:-rocm/atom-dev:nightly_202612050750}
-ATOM_CONTAINER=${ATOM_CONTAINER:-jacchang_atom_1208}
+ATOM_CONTAINER=${ATOM_CONTAINER:-${USER}_atom_1208}
 VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616}
-VLLM_CONTAINER=${VLLM_CONTAINER:-jacchang_vllm_1204}
+VLLM_CONTAINER=${VLLM_CONTAINER:-${USER}_vllm_1204}
 
 FRAMEWORK=sglang
 CONC_LIST=""
@@ -52,7 +53,7 @@ DURATION=3600
 TAG=""
 QUICK=0; SMOKE=0; DRY_RUN=0; NO_BENCH=0; STOP=0
 GATE=""
-EPLB=0
+EPLB=""  # empty: the recipe decides per conc (on at c512)
 EPLB_MAP=${EPLB_MAP:-$HERE/eplb/c512_map_all.pt}
 PDI=""
 K12=1
@@ -71,6 +72,7 @@ while [ $# -gt 0 ]; do
     --smoke)      SMOKE=1; shift ;;
     --gate)       GATE="$2"; shift 2 ;;
     --eplb)       EPLB=1; shift ;;
+    --no-eplb)    EPLB=0; shift ;;
     --eplb-map)   EPLB=1; EPLB_MAP="$2"; shift 2 ;;
     --pdi)        PDI="$2"; shift 2 ;;
     --no-k12)     K12=0; shift ;;
@@ -142,11 +144,17 @@ ensure_container() {  # name image [extra docker run args]
   container_running "$name" && return 0
   log "creating container $name from $image"
   docker rm -f "$name" > /dev/null 2>&1
+  # The scripts, results and InferenceX must be visible at the same paths inside.
+  local mounts=(-v /shared_nfs:/shared_nfs) d
+  for d in "$HOME" "$BENCH_HOME" "$IX"; do
+    case "$d/" in /shared_nfs/*|"$HOME"/?*) continue ;; esac
+    mounts+=(-v "$d:$d")
+  done
   docker run -d --name "$name" --network=host --ipc=host \
     --device=/dev/kfd --device=/dev/dri --group-add video \
     --cap-add=IPC_LOCK --cap-add=SYS_PTRACE --security-opt seccomp=unconfined --security-opt label=disable \
     --ulimit memlock=-1:-1 --ulimit nofile=1048576:1048576 \
-    -v /shared_nfs:/shared_nfs -v /home/jacchang:/home/jacchang "$@" \
+    "${mounts[@]}" "$@" \
     --entrypoint sleep "$image" infinity > /dev/null || die "docker run $name failed"
 }
 
@@ -188,7 +196,7 @@ if [ -z "$TAG" ]; then
   TAG="DEP8-${FRAMEWORK}-dspark5"
   [ "$ACC_MODE" = golden ] && TAG="$TAG-golden$GOLDEN_AL"
   [ -n "$GATE" ] && TAG="$TAG-$GATE"
-  [ "$EPLB" = 1 ] && TAG="$TAG-eplb"
+  [ "$EPLB" = 1 ] && TAG="$TAG-eplb"; [ "$EPLB" = 0 ] && TAG="$TAG-noeplb"
   [ "$K12" = 0 ] && TAG="$TAG-nok12"
   [ -n "$PDI" ] && TAG="$TAG-pdi$PDI"
   [ "$FRAMEWORK" = atom ] && [ "$OFFLOAD" = 0 ] && TAG="$TAG-nooffload"
@@ -237,7 +245,7 @@ if [ "$DRY_RUN" = 1 ]; then
     printf '    %s %s\n' "${ENV_ARGS[@]}"
     if [ "$FRAMEWORK" = sglang ] && container_running "$SGLANG_CONTAINER" && \
        docker exec "$SGLANG_CONTAINER" test -d /sgl-workspace/sglang_dsv41; then
-      tmp=$(mktemp -d /shared_nfs/jacchang/tmp_dryrun.XXXX); chmod 777 "$tmp"
+      tmp=$(mktemp -d /shared_nfs/$USER/tmp_dryrun.XXXX); chmod 777 "$tmp"
       docker exec "${ENV_ARGS[@]}" -e RESULT_DIR="$tmp" -e DRY_RUN=1 "$SGLANG_CONTAINER" bash "$HERE/$RECIPE"
       rm -rf "$tmp"
     fi
@@ -250,7 +258,7 @@ mkdir -p "$ROOT" && chmod 777 "$ROOT"
 {
   echo "=== $(date -Is) DeepSeek-V4.1-Flash AgentX framework=$FRAMEWORK host=$(hostname -s) ==="
   echo "tag=$TAG conc=($CONC_LIST) duration=$DURATION acc=$ACC_MODE golden_al=$GOLDEN_AL"
-  [ "$FRAMEWORK" = sglang ] && echo "eplb=$EPLB k12=$K12 pdi=${PDI:-per-conc} gate=${GATE:-none}"
+  [ "$FRAMEWORK" = sglang ] && echo "eplb=${EPLB:-per-conc} k12=$K12 pdi=${PDI:-per-conc} gate=${GATE:-none}"
   echo "extra_server_args=${EXTRA_SERVER_ARGS:-none} extra_env=${EXTRA_ENV[*]:-none}"
   echo "ix=$IX@$(git -C "$IX" rev-parse --short HEAD 2>/dev/null) image=$IMAGE container=$CONTAINER"
   echo "scripts=$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null)$(git -C "$HERE" diff --quiet -- . 2>/dev/null || echo +dirty)"

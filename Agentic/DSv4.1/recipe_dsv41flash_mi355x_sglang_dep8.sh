@@ -26,7 +26,10 @@
 #          patches/0001  K1 HIP mega_mhc + K2 fused attention + wo_a   (on: SGLANG_HIP_DSV41_MEGA_MHC_HIP,
 #                                                                        SGLANG_HIP_DSV41_FUSED_ATTN_WO_A)
 #          patches/0002  K3 top-k CSR cache                            (off: SGLANG_HIP_DSV41_TOPK_CSR_CACHE=0)
-#          patches/0003  static EPLB inside the ROCm router gate       (off unless EPLB=1)
+#          patches/0003  static EPLB inside the ROCm router gate       (on at c512: EPLB=1, map eplb/c512_map_all.pt)
+#          The same trees as git branches: Jacob0226/sglang dsv41-agentx-mi355x-1209 (main 1cc128b59b + one snapshot
+#          commit of sglang_56082 + patches/0001-0003, python/ identical to the run tree) and Jacob0226/aiter
+#          dsv41-agentx-mi355x-1209 (86f6e5161 + patches/aiter/0001).
 # Router:  sglang_router 0.3.2 from kk's tree (request-id / routed_dp_rank routing), /sgl-workspace/pydeps_router_rdr
 #          (wheel /shared_nfs/jacchang/dsv41_1125/kk_router_wheel_rdr/).
 # Mono:    not used (sgl-amd-mono 48b650e is in the image, no --enable-amd-monokernel).
@@ -35,13 +38,15 @@
 # Nodes:   crsuse2-m2m-v3-150..153, 8 x MI355X, DEP8, one lane a node.
 #
 # ---- Per-concurrency settings ---------------------------------------------------------------------------------------
-# 3600 s windows, golden AL, c256 / c384 without K1K2, tok/s/GPU (result json per_gpu.total_tput_tps) / P90 interactivity:
-#   conc  PDI   result                    alternatives on the same stack
-#    256   64   208,456 / 188.5           PDI48 207,720 / 175.0, PDI32 204,983 / 154.9
-#    384   64   286,272 / 169.5           PDI48 284,349 / 155.2, PDI32 278,608 / 136.5
-#    512   48   357,725 / 142.2 (K1K2)    PDI32 354,725 / 120.2, PDI56 (K1K2) 347,151 / 151.0, PDI64 328,200 / 158.3
-#               368,966 / 151.4 (K1K2 + EPLB=1 + shader copies, 12-09)
-#   1024    8   489,125 / 45.1            PDI32 (K1K2) 394,811 / 107.8; PDI16 (K1K2) hung (ROCr blit queue)
+# 3600 s windows, golden AL, defaults of this script (K1K2 on; c256 / c384 were measured before shader copies became
+# the default), tok/s/GPU (result json per_gpu.total_tput_tps) / P90 interactivity:
+#   conc  PDI   result                    alternatives
+#    256   96   209,313 / 209.5           PDI64 207,948 / 189.3 (+ fp8 draft lm_head); K1K2 off: PDI64 208,456 / 188.5
+#    384   80   282,010 / 182.0           PDI64 287,608 / 172.7 (+ fp8 draft lm_head); K1K2 off: PDI64 286,272 / 169.5
+#    512   48   368,966 / 151.4 (EPLB=1)  EPLB=0 361,350 / 144.8; PDI56 EPLB=1 (no shader copies) 306,974 / 152.2
+#   1024    8   489,125 / 45.1 (K1K2 off) PDI32 (K1K2) 394,811 / 107.8; PDI16 (K1K2) hung (ROCr blit queue)
+# Not in the defaults: fp8 draft lm_head (--speculative-dspark-lm-head-dtype fp8, GSM8K 0.908) hung 2 of 2 c512 runs
+# with EPLB=1; HiCache io backend kernel + page_first hung once before shader copies (being re-measured).
 # Every point schedules like c1024 (decode graphs to bs 128, MegaMoE decode MTPR 1024, no adaptive prefill chunk,
 # no engram host staging): the c512 defaults (PDI32 + adaptive chunk + coalesce delayer) hung 3 runs out of 3.
 set -eo pipefail
@@ -58,13 +63,17 @@ FLYDSL_DIR=${FLYDSL_DIR:-$W/pydeps_fly055}
 ROUTER_DIR=${ROUTER_DIR:-$W/pydeps_router_rdr}
 MORI=${MORI:-$W/mori}
 
+HERE=$(cd "$(dirname "$0")" && pwd)
+DEF_EPLB=0
 case "$CONC" in
-  256|384) DEF_PDI=64 ;;
-  512) DEF_PDI=48 ;;
+  256) DEF_PDI=96 ;;
+  384) DEF_PDI=80 ;;
+  512) DEF_PDI=48; DEF_EPLB=1 ;;
   1024) DEF_PDI=8 ;;
   *) DEF_PDI=48; echo "CONC $CONC has no measured PDI; using 48" ;;
 esac
 PDI=${PDI:-$DEF_PDI}
+EPLB=${EPLB:-$DEF_EPLB}
 
 # ---- environment -------------------------------------------------------------------------------------------------
 export HIP_VISIBLE_DEVICES=${GPUS:-0,1,2,3,4,5,6,7}
@@ -127,9 +136,9 @@ export MORI_SHMEM_HEAP_SIZE=${MORI_SHMEM_HEAP_SIZE:-15032385536}
 # the MoE imbalance it removes (1h c512 PDI32: 353,116 / 117.7 vs 354,725 / 120.2). GSM8K with the patch 0.909;
 # 1h c512 PDI48 368,966 / 151.4 (K1K2 alone 357,725 / 142.2), which needs GPU_FORCE_BLIT_COPY_SIZE above.
 OPT_ARGS=()
-if [ "${EPLB:-0}" = 1 ]; then
+if [ "$EPLB" = 1 ]; then
   export SGLANG_HIP_ROUTER_GATE_STATIC_EPLB=1
-  OPT_ARGS=(--init-expert-location "${EPLB_MAP:?EPLB_MAP}" --ep-num-redundant-experts 0)
+  OPT_ARGS=(--init-expert-location "${EPLB_MAP:-$HERE/eplb/c512_map_all.pt}" --ep-num-redundant-experts 0)
 fi
 # /start_profile needs an admin key (helper: prof_trigger.sh in dsv41_1125).
 [ -n "${ADMIN_KEY:-}" ] && OPT_ARGS+=(--admin-api-key "$ADMIN_KEY")
@@ -171,7 +180,7 @@ ROUTER_CMD=(
 mkdir -p "$RESULT_DIR/reqlog"
 printf '%q ' "${SERVER_CMD[@]}" > "$RESULT_DIR/sglang_command.txt"; echo >> "$RESULT_DIR/sglang_command.txt"
 printf '%q ' "${ROUTER_CMD[@]}" > "$RESULT_DIR/router_command.txt"; echo >> "$RESULT_DIR/router_command.txt"
-env | grep -E '^(SGLANG_|MORI_|AITER_|HSA_|GPU_MAX|PYTHONPATH)' | sort > "$RESULT_DIR/env.txt"
+env | grep -E '^(SGLANG_|MORI_|AITER_|HSA_|GPU_|PYTHONPATH)' | sort > "$RESULT_DIR/env.txt"
 if [ "${DRY_RUN:-0}" = 1 ]; then
   cat "$RESULT_DIR/env.txt" "$RESULT_DIR/sglang_command.txt" "$RESULT_DIR/router_command.txt"; exit 0
 fi
@@ -213,5 +222,5 @@ fi
 setsid "${ROUTER_CMD[@]}" > "$RESULT_DIR/router.log" 2>&1 &
 ROUTER_PID=$!
 wait_health "$PORT" "$ROUTER_PID" "$RESULT_DIR/router.log"
-echo "$(date -Is) READY router :$PORT server :$BACKEND_PORT pdi=$PDI eplb=${EPLB:-0} k12=${K12:-1}" | tee "$RESULT_DIR/READY"
+echo "$(date -Is) READY router :$PORT server :$BACKEND_PORT pdi=$PDI eplb=$EPLB k12=${K12:-1}" | tee "$RESULT_DIR/READY"
 wait "$SERVER_PID"
