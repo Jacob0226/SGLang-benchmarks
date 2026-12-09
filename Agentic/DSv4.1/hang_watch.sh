@@ -34,7 +34,7 @@ while ss -ltn | grep -q ":$BACKEND_PORT "; do
     # Which kernel each GPU is running: MegaMoE on 7 ranks and something else on one names the rank that left.
     for p in $(ps -eo pid=,stat=,args= | awk '$2 !~ /Z/ && $3 ~ /sglang::scheduler_DP/ {print $1}'); do
       echo "== $p $(cat /proc/$p/comm)"
-      timeout 90 rocgdb -p "$p" -batch -ex "info agents" -ex "info queues" -ex "info dispatches" 2>&1 | grep -v "^\[New Thread" | head -80
+      timeout 90 rocgdb -p "$p" -batch -ex "info agents" -ex "info queues" -ex "info dispatches" 2>&1 | grep -vE "^\[(New (Thread|LWP)|Thread )" | head -200
     done > "$RESULT_DIR/hang_gpu_dispatch.txt" 2>&1
     echo "HANG $last" > "$RESULT_DIR/HANG"
     bash "$HERE/kill_sglang.sh"
