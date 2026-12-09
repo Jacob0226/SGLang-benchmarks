@@ -18,7 +18,8 @@
 #
 # MTP acceptance is simulated at the golden AL in golden_al/glm5.3flash_mtp.yaml
 # by default, so a run-to-run difference is the system's, not the drafter's.
-# MTP depth is per concurrency (see conc_defaults); --mtp-steps pins one depth.
+# MTP depth is per concurrency (see conc_defaults; on MI355X MTP3 at conc 1-8,
+# MTP5 above); --mtp-steps pins one depth.
 #
 #   ./ix_agentx_glm53flash.sh                      # TP4, conc 1 4 8 16 32 64
 #   ./ix_agentx_glm53flash.sh --smoke --conc 4     # plumbing check, ~20 min
@@ -391,13 +392,19 @@ case "$PLATFORM" in
         # also carried the decode kernel changes in glm53-1108-agentic-opt;
         # without ReplaySSM those alone moved quick-mode P90 by -2% to +1%.
         #
-        # MTP3 at conc 1 on FP4, MTP5 elsewhere. 3600 s, golden AL, 1203 image,
-        # P90 interactivity / total tok/s/GPU at conc 1:
-        #   FP4 monokernel  MTP3 475.0 / 7,037   MTP5 436.6 / 6,680
-        #   FP8             MTP3 298.1 / 5,499   MTP5 321.3 / 5,540
+        # MTP3 at conc 1-8 on both checkpoints, MTP5 from conc 16. The narrow
+        # monokernel covers at most 16 rows at TP4: 4 requests at MTP3 (4 rows
+        # each) but only 2 at MTP5, so a larger MTP5 batch falls back to
+        # SGLang. 3600 s, golden AL, 1203 image, P90 interactivity / total
+        # tok/s/GPU:
+        #   conc 1 FP4 monokernel  MTP3 475.0 / 7,037   MTP5 436.6 / 6,680
+        #   conc 1 FP8 no mono     MTP3 298.1 / 5,499   MTP5 321.3 / 5,540
+        #   conc 8 FP8 no mono     MTP3 216.0           MTP5 222.3
+        # Without the monokernel FP8 is a few percent better at MTP5; pass
+        # --mtp-steps 5 for that comparison.
         conc_defaults() {
             local c="$1"
-            if [ "$c" -eq 1 ] && [ "$PRECISION_ARG" = fp4 ]; then
+            if [ "$c" -le 8 ]; then
                 MTP_STEPS="${USER_MTP_STEPS:-3}"
             else
                 MTP_STEPS="${USER_MTP_STEPS:-5}"
