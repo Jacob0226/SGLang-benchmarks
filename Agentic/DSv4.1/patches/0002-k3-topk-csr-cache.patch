@@ -1,0 +1,133 @@
+diff --git a/python/sglang/kernels/ops/attention/dsv4/opus_v41_attention_hip.py b/python/sglang/kernels/ops/attention/dsv4/opus_v41_attention_hip.py
+index 2efe90b..42e0be6 100644
+--- a/python/sglang/kernels/ops/attention/dsv4/opus_v41_attention_hip.py
++++ b/python/sglang/kernels/ops/attention/dsv4/opus_v41_attention_hip.py
+@@ -158,9 +158,12 @@ def _two_source_csr(
+     extra_indices: Optional[torch.Tensor],
+     extra_topk_length: Optional[torch.Tensor],
+     csr_cache: Optional[dict],
++    compress_ratio: Optional[int] = None,
+ ):
+     """((swa values, scales, CSR indices, indptr), (compressed ...)): the SWA cache as the
+-    extend source, the compressed cache (or an empty list on the SWA rows) as the prefix."""
++    extend source, the compressed cache (or an empty list on the SWA rows) as the prefix.
++    With compress_ratio 1 or 2 the compressed lists' CSR is cached under a key led by the
++    ratio, which drop_folded_sparse_indices clears when an index source rewrites them."""
+     swa_values, swa_scales = _rows(k_cache)
+     key = (
+         "opus_swa_csr",
+@@ -176,9 +179,21 @@ def _two_source_csr(
+     swa_idx, swa_ptr = swa_csr
+     if extra_k_cache is not None:
+         prefix_values, prefix_scales = _rows(extra_k_cache)
+-        prefix_idx, prefix_ptr = dense_to_csr(
+-            extra_indices.reshape(n, -1), extra_topk_length
+-        )
++        topk_key = None
++        if csr_cache is not None and compress_ratio in (1, 2):
++            topk_key = (
++                compress_ratio,
++                "opus_topk_csr",
++                extra_indices.data_ptr(),
++                tuple(extra_indices.shape),
++                extra_topk_length.data_ptr(),
++            )
++        topk_csr = csr_cache.get(topk_key) if topk_key is not None else None
++        if topk_csr is None:
++            topk_csr = dense_to_csr(extra_indices.reshape(n, -1), extra_topk_length)
++            if topk_key is not None:
++                csr_cache[topk_key] = topk_csr
++        prefix_idx, prefix_ptr = topk_csr
+     else:
+         prefix_values, prefix_scales = swa_values, swa_scales
+         prefix_idx = swa_idx[:1]
+@@ -238,6 +253,7 @@ def opus_v41_fused_attention_rope_cast(
+     extra_topk_length: Optional[torch.Tensor] = None,
+     csr_cache: Optional[dict] = None,
+     q_is_rotated: bool = True,
++    compress_ratio: Optional[int] = None,
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     """opus_v41_sparse_attention followed by the wo_a front end in one aiter launch:
+     returns the inverse-RoPE'd attention output as fp8 [n, h/8, 4096] codes and uint8
+@@ -262,6 +278,7 @@ def opus_v41_fused_attention_rope_cast(
+         extra_indices,
+         extra_topk_length,
+         csr_cache,
++        compress_ratio,
+     )
+     out, out_scale, _ = aiter_fused_norm_rope_attn_rope_cast()(
+         q.contiguous(),
+@@ -304,6 +321,7 @@ def opus_v41_sparse_attention(
+     extra_topk_length: Optional[torch.Tensor] = None,
+     csr_cache: Optional[dict] = None,
+     q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
++    compress_ratio: Optional[int] = None,
+ ) -> torch.Tensor:
+     """q [n, h, 512] bf16 over the first topk_length[t] slots of indices[t] in the SWA
+     cache, then those of extra_indices[t] in the compressed cache; returns [n, h, 512] bf16.
+@@ -334,6 +352,7 @@ def opus_v41_sparse_attention(
+         extra_indices,
+         extra_topk_length,
+         csr_cache,
++        compress_ratio,
+     )
+     return mla_sparse_prefill_v41(
+         q8,
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 0ba949e..1a3dc77 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1210,6 +1210,8 @@ class Envs:
+     SGLANG_HIP_DSV41_MEGA_MHC_HIP = EnvBool(False)
+     # decode / verify attention also does the inverse RoPE and block32 wo_a mxfp8 quant
+     SGLANG_HIP_DSV41_FUSED_ATTN_WO_A = EnvBool(False)
++    # decode / verify attention builds a ratio's top-k CSR once per index source, not per layer
++    SGLANG_HIP_DSV41_TOPK_CSR_CACHE = EnvBool(False)
+     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
+     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
+     # INT4 at every size.
+diff --git a/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py b/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
+index 0c37ac6..a265328 100644
+--- a/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
++++ b/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
+@@ -3518,6 +3518,11 @@ class DeepseekV4HipRadixBackend(
+                         ),
+                         csr_cache=core_attn_metadata._aiter_sparse_masked_indices,
+                         q_is_rotated=q_rope_freqs is None,
++                        compress_ratio=(
++                            compress_ratio
++                            if envs.SGLANG_HIP_DSV41_TOPK_CSR_CACHE.get()
++                            else None
++                        ),
+                     )
+             if (
+                 backend == "aiter_sparse"
+@@ -3589,6 +3594,8 @@ class DeepseekV4HipRadixBackend(
+                 input_dict["csr_cache"] = (
+                     core_attn_metadata._aiter_sparse_masked_indices
+                 )
++                if envs.SGLANG_HIP_DSV41_TOPK_CSR_CACHE.get():
++                    input_dict["compress_ratio"] = compress_ratio
+             o = flash_mla_with_kvcache_entrypoint(**input_dict, backend=backend)[0]
+ 
+             o = o.squeeze(1)
+diff --git a/python/sglang/srt/layers/attention/hip_flash_mla.py b/python/sglang/srt/layers/attention/hip_flash_mla.py
+index 78580d7..05a360c 100644
+--- a/python/sglang/srt/layers/attention/hip_flash_mla.py
++++ b/python/sglang/srt/layers/attention/hip_flash_mla.py
+@@ -68,6 +68,7 @@ def aiter_sparse_decode_fwd(
+     extra_topk_length: Optional[torch.Tensor] = None,
+     csr_cache: Optional[dict] = None,
+     q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
++    compress_ratio: Optional[int] = None,
+     **_,
+ ):
+     """aiter's gfx950 gluon sparse decode kernel (pa_decode_sparse) behind the
+@@ -94,6 +95,7 @@ def aiter_sparse_decode_fwd(
+             ),
+             csr_cache=csr_cache,
+             q_rope_freqs=q_rope_freqs,
++            compress_ratio=compress_ratio,
+         )
+         if inv_rope is not None:
+             _apply_inverse_rope(out, inv_rope)

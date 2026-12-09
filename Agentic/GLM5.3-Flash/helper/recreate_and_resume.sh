@@ -55,7 +55,7 @@ docker exec "$NAME" bash -c 'ls -d /data/huggingface/hub/nvidia/GLM-5.3-Flash-NV
     || { say "checkpoint not visible in the container"; exit 1; }
 say "container up, checkpoint visible; resuming sweep '$TAG'"
 
-docker exec -d -w /home/jacchang/SGLang-benchmarks/Agentic "$NAME" bash -lc \
+docker exec -d -w /home/jacchang/SGLang-benchmarks/Agentic/GLM5.3-Flash "$NAME" bash -lc \
     "./ix_agentx_glm53flash.sh --conc \"$CONC\" --gpus $GPUS --duration $DURATION \
      --tag $TAG --env AGENTIC_WARMUP_GRACE_PERIOD=3600 >> $L/glm53flash_${TAG}.log 2>&1"
 say "resumed; finished concurrencies will be skipped"

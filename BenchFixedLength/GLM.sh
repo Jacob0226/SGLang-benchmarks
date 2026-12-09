@@ -166,7 +166,7 @@
 #   off. Every concurrency gets its own server, bench mode included.
 #
 # [golden-al] --golden-al pins the accept length to the Agentic golden curve
-#   Same env as Agentic/recipe_glm53flash_mi355x_sglang_mtp.sh: the verify
+#   Same env as Agentic/GLM5.3-Flash/recipe_glm53flash_mi355x_sglang_mtp.sh: the verify
 #   outcome is simulated at the AL that golden_al/glm5.3flash_mtp.yaml lists for
 #   the server's MTP steps (3: 2.99, 5: 3.56), so traces line up with the golden
 #   Agentic lines. GOLDEN_AL=<al> pins one value for every server.
@@ -1206,7 +1206,7 @@ start_server() {
         if [ "$GOLDEN_AL_ENABLED" == "true" ]; then
             local _al="${GOLDEN_AL:-}"
             if [ -z "$_al" ]; then
-                _al=$(python3 - "${GOLDEN_AL_CURVE:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../Agentic/golden_al/glm5.3flash_mtp.yaml}" "$_spec_steps" <<'EOF'
+                _al=$(python3 - "${GOLDEN_AL_CURVE:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../Agentic/GLM5.3-Flash/golden_al/glm5.3flash_mtp.yaml}" "$_spec_steps" <<'EOF'
 import sys, yaml
 [(model, modes)] = yaml.safe_load(open(sys.argv[1])).items()
 print(modes["thinking_on"][int(sys.argv[2])])

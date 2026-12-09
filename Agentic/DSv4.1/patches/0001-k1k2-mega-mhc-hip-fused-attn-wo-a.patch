@@ -1,0 +1,428 @@
+diff --git a/python/sglang/kernels/ops/attention/dsv4/opus_v41_attention_hip.py b/python/sglang/kernels/ops/attention/dsv4/opus_v41_attention_hip.py
+index 8f2f20b..2efe90b 100644
+--- a/python/sglang/kernels/ops/attention/dsv4/opus_v41_attention_hip.py
++++ b/python/sglang/kernels/ops/attention/dsv4/opus_v41_attention_hip.py
+@@ -148,6 +148,141 @@ def _rows(cache: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+     return values, rows[:, data:]
+ 
+ 
++def _two_source_csr(
++    n: int,
++    device: torch.device,
++    k_cache: torch.Tensor,
++    indices: torch.Tensor,
++    topk_length: torch.Tensor,
++    extra_k_cache: Optional[torch.Tensor],
++    extra_indices: Optional[torch.Tensor],
++    extra_topk_length: Optional[torch.Tensor],
++    csr_cache: Optional[dict],
++):
++    """((swa values, scales, CSR indices, indptr), (compressed ...)): the SWA cache as the
++    extend source, the compressed cache (or an empty list on the SWA rows) as the prefix."""
++    swa_values, swa_scales = _rows(k_cache)
++    key = (
++        "opus_swa_csr",
++        indices.data_ptr(),
++        tuple(indices.shape),
++        topk_length.data_ptr(),
++    )
++    swa_csr = csr_cache.get(key) if csr_cache is not None else None
++    if swa_csr is None:
++        swa_csr = dense_to_csr(indices.reshape(n, -1), topk_length)
++        if csr_cache is not None:
++            csr_cache[key] = swa_csr
++    swa_idx, swa_ptr = swa_csr
++    if extra_k_cache is not None:
++        prefix_values, prefix_scales = _rows(extra_k_cache)
++        prefix_idx, prefix_ptr = dense_to_csr(
++            extra_indices.reshape(n, -1), extra_topk_length
++        )
++    else:
++        prefix_values, prefix_scales = swa_values, swa_scales
++        prefix_idx = swa_idx[:1]
++        prefix_ptr = torch.zeros(n + 1, dtype=torch.int32, device=device)
++    return (
++        (swa_values, swa_scales, swa_idx, swa_ptr),
++        (prefix_values, prefix_scales, prefix_idx, prefix_ptr),
++    )
++
++
++@functools.cache
++def aiter_fused_norm_rope_attn_rope_cast():
++    """aiter's fused Q RoPE + two-source MXFP8 sparse attention + inverse RoPE + group32
++    MXFP8 output, or None on an aiter without it."""
++    try:
++        from aiter.ops.fused_norm_rope_attn_rope_cast import (
++            fused_norm_rope_attn_rope_cast,
++        )
++    except ImportError:
++        return None
++    return fused_norm_rope_attn_rope_cast
++
++
++def opus_v41_fused_attention_supported(
++    q: torch.Tensor, k_cache: torch.Tensor, extra_k_cache: Optional[torch.Tensor]
++) -> bool:
++    """Whether opus_v41_fused_attention_rope_cast takes this call: MXFP8 caches on both
++    sources (the fused entry reads no FP4 rows) and a head count it was built for."""
++    if aiter_fused_norm_rope_attn_rope_cast() is None:
++        return False
++    from aiter.ops.fused_norm_rope_attn_rope_cast import (
++        is_fused_norm_rope_attn_rope_cast_supported,
++    )
++
++    mxfp8 = KVLayout.V41_NEW.bytes_per_token
++    return (
++        q.dtype == torch.bfloat16
++        and q.shape[-1] == 512
++        and k_cache.shape[-1] == mxfp8
++        and (extra_k_cache is None or extra_k_cache.shape[-1] == mxfp8)
++        and is_fused_norm_rope_attn_rope_cast_supported(q.shape[-2], 512)
++    )
++
++
++def opus_v41_fused_attention_rope_cast(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    indices: torch.Tensor,
++    topk_length: torch.Tensor,
++    attn_sink: Optional[torch.Tensor],
++    softmax_scale: float,
++    cos: torch.Tensor,
++    sin: torch.Tensor,
++    positions: torch.Tensor,
++    extra_k_cache: Optional[torch.Tensor] = None,
++    extra_indices: Optional[torch.Tensor] = None,
++    extra_topk_length: Optional[torch.Tensor] = None,
++    csr_cache: Optional[dict] = None,
++    q_is_rotated: bool = True,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """opus_v41_sparse_attention followed by the wo_a front end in one aiter launch:
++    returns the inverse-RoPE'd attention output as fp8 [n, h/8, 4096] codes and uint8
++    e8m0 [n, h/8, 128] group32 scales, the operands of the block32 wo_a GEMM.
++    cos/sin are bf16 [P, 32] adjacent-pair tables and positions [n] index them."""
++    n, h, d = q.shape
++    if n == 0:
++        return (
++            torch.empty((0, h // 8, 8 * d), dtype=torch.float8_e4m3fn, device=q.device),
++            torch.empty((0, h // 8, 8 * d // 32), dtype=torch.uint8, device=q.device),
++        )
++    (
++        (swa_values, swa_scales, swa_idx, swa_ptr),
++        (prefix_values, prefix_scales, prefix_idx, prefix_ptr),
++    ) = _two_source_csr(
++        n,
++        q.device,
++        k_cache,
++        indices,
++        topk_length,
++        extra_k_cache,
++        extra_indices,
++        extra_topk_length,
++        csr_cache,
++    )
++    out, out_scale, _ = aiter_fused_norm_rope_attn_rope_cast()(
++        q.contiguous(),
++        prefix_values,
++        prefix_scales,
++        prefix_idx,
++        prefix_ptr,
++        swa_values,
++        swa_scales,
++        swa_idx,
++        swa_ptr,
++        attn_sink.float().contiguous() if attn_sink is not None else None,
++        softmax_scale,
++        cos=cos,
++        sin=sin,
++        positions=positions.reshape(-1),
++        q_is_rotated=q_is_rotated,
++    )
++    return out, out_scale.view(torch.uint8)
++
++
+ @functools.cache
+ def aiter_mla_sparse_prefill_v41():
+     """aiter's opus ``mla_sparse_prefill_v41`` (aiter #6675 and later); raises ImportError
+@@ -186,28 +321,20 @@ def opus_v41_sparse_attention(
+         q8, q_scale = fp8_grid_quantize(q.reshape(n * h, d))
+     q8 = q8.view(n, h, d)
+     q_scale = q_scale.view(n, h, d // 32)
+-    swa_values, swa_scales = _rows(k_cache)
+-    key = (
+-        "opus_swa_csr",
+-        indices.data_ptr(),
+-        tuple(indices.shape),
+-        topk_length.data_ptr(),
++    (
++        (swa_values, swa_scales, swa_idx, swa_ptr),
++        (prefix_values, prefix_scales, prefix_idx, prefix_ptr),
++    ) = _two_source_csr(
++        n,
++        q.device,
++        k_cache,
++        indices,
++        topk_length,
++        extra_k_cache,
++        extra_indices,
++        extra_topk_length,
++        csr_cache,
+     )
+-    swa_csr = csr_cache.get(key) if csr_cache is not None else None
+-    if swa_csr is None:
+-        swa_csr = dense_to_csr(indices.reshape(n, -1), topk_length)
+-        if csr_cache is not None:
+-            csr_cache[key] = swa_csr
+-    swa_idx, swa_ptr = swa_csr
+-    if extra_k_cache is not None:
+-        prefix_values, prefix_scales = _rows(extra_k_cache)
+-        prefix_idx, prefix_ptr = dense_to_csr(
+-            extra_indices.reshape(n, -1), extra_topk_length
+-        )
+-    else:
+-        prefix_values, prefix_scales = swa_values, swa_scales
+-        prefix_idx = swa_idx[:1]
+-        prefix_ptr = torch.zeros(n + 1, dtype=torch.int32, device=q.device)
+     return mla_sparse_prefill_v41(
+         q8,
+         q_scale,
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 3add96c..0ba949e 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1206,6 +1206,10 @@ class Envs:
+     # aiter FlyDSL Mega-mHC launch, for row counts up to MAX_ROWS.
+     SGLANG_HIP_DSV41_MEGA_MHC = EnvBool(False)
+     SGLANG_HIP_DSV41_MEGA_MHC_MAX_ROWS = EnvInt(2048)
++    # run the Mega-mHC seams on aiter's HIP kernel instead of FlyDSL (bf16 / mxfp8 outputs)
++    SGLANG_HIP_DSV41_MEGA_MHC_HIP = EnvBool(False)
++    # decode / verify attention also does the inverse RoPE and block32 wo_a mxfp8 quant
++    SGLANG_HIP_DSV41_FUSED_ATTN_WO_A = EnvBool(False)
+     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
+     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
+     # INT4 at every size.
+diff --git a/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py b/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
+index 197bc6c..0c37ac6 100644
+--- a/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
++++ b/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
+@@ -137,6 +137,7 @@ if TYPE_CHECKING:
+     from sglang.srt.model_executor.model_runner import ModelRunner
+ 
+ logger = logging.getLogger(__name__)
++_FUSED_ATTN_WO_A_LOGGED = False
+ 
+ _DSPARK_DRAFT_RAW_METADATA = envs.SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA.get()
+ 
+@@ -3344,12 +3345,15 @@ class DeepseekV4HipRadixBackend(
+         inv_rope: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+         wo_a_quant_freqs: Optional[torch.Tensor] = None,
+         q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
++        wo_a_rope: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+         **_,
+     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+         """inv_rope=(freqs_real, positions) has the kernel apply the inverse RoPE
+         to the last freqs_real.shape[-1] dims of every output head. q_rope_freqs, the same
+         pair: q arrives unroped; the V4.1 interleaved aiter_sparse route ropes it inside its
+-        q quant, any other route ropes it in place first."""
++        q quant, any other route ropes it in place first. wo_a_rope=(cos, sin, positions):
++        where the V4.1 interleaved route can, return the inverse-RoPE'd block32 wo_a
++        mxfp8 (codes, scales) from one fused aiter launch instead of the bf16 output."""
+         if self.mtp_enabled and forward_batch.forward_mode.is_idle():
+             return q.new_empty(q.shape[0], q.shape[1], layer.v_head_dim)
+ 
+@@ -3477,6 +3481,44 @@ class DeepseekV4HipRadixBackend(
+                 )
+ 
+             backend = resolve_hip_flashmla_backend()
++            if (
++                wo_a_rope is not None
++                and backend == "aiter_sparse"
++                and hip_kv_layout_interleaved()
++            ):
++                from sglang.kernels.ops.attention.dsv4.opus_v41_attention_hip import (
++                    opus_v41_fused_attention_rope_cast,
++                    opus_v41_fused_attention_supported,
++                )
++
++                b, s, h, d = q.shape
++                q3 = q.reshape(b * s, h, d)
++                if opus_v41_fused_attention_supported(q3, swa_k_cache, extra_k_cache):
++                    global _FUSED_ATTN_WO_A_LOGGED
++                    if not _FUSED_ATTN_WO_A_LOGGED:
++                        _FUSED_ATTN_WO_A_LOGGED = True
++                        logger.info(
++                            "V4.1 attention returns the wo_a mxfp8 operands "
++                            "(aiter fused_norm_rope_attn_rope_cast)"
++                        )
++                    if core_attn_metadata._aiter_sparse_masked_indices is None:
++                        core_attn_metadata._aiter_sparse_masked_indices = {}
++                    return opus_v41_fused_attention_rope_cast(
++                        q3,
++                        swa_k_cache,
++                        swa_page_indices,
++                        swa_topk_lengths,
++                        attn_sink,
++                        self.softmax_scale,
++                        *wo_a_rope,
++                        extra_k_cache=extra_k_cache,
++                        extra_indices=extra_indices,
++                        extra_topk_length=(
++                            extra_topk_lengths if extra_k_cache is not None else None
++                        ),
++                        csr_cache=core_attn_metadata._aiter_sparse_masked_indices,
++                        q_is_rotated=q_rope_freqs is None,
++                    )
+             if (
+                 backend == "aiter_sparse"
+                 and q_rope_freqs is None
+diff --git a/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py b/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py
+index 0104d1e..9a717ea 100644
+--- a/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py
++++ b/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py
+@@ -558,6 +558,21 @@ def can_use_mega_mhc(
+     )
+ 
+ 
++_HIP_MEGA_MHC = _is_gfx95_supported and envs.SGLANG_HIP_DSV41_MEGA_MHC_HIP.get()
++# hc_fn data_ptr -> its aiter HIP Mega-mHC pack, made once per weight
++_HIP_MEGA_MHC_FN = {}
++
++
++def _hip_mega_mhc_fn(hc_fn: torch.Tensor) -> torch.Tensor:
++    packed = _HIP_MEGA_MHC_FN.get(hc_fn.data_ptr())
++    if packed is None:
++        from aiter.ops.mega_mhc import mega_mhc_shuffle_fn
++
++        packed = mega_mhc_shuffle_fn(hc_fn)
++        _HIP_MEGA_MHC_FN[hc_fn.data_ptr()] = packed
++    return packed
++
++
+ def _mega_mhc(
+     layer,
+     x: Optional[torch.Tensor],
+@@ -574,6 +589,32 @@ def _mega_mhc(
+     from aiter.ops.flydsl import flydsl_mega_mhc
+ 
+     has_post = x is not None
++    if _HIP_MEGA_MHC and out_dtype in ("bf16", "mxfp8"):
++        # aiter's HIP kernel of the same seam (it has no fp8_grid output)
++        from aiter.ops.mega_mhc import mega_mhc
++
++        new_residual, post_out, comb_out, layer_input, next_pre = mega_mhc(
++            residual,
++            _hip_mega_mhc_fn(hc_fn),
++            hc_scale.float().contiguous(),
++            hc_base.float().contiguous(),
++            layer.rms_norm_eps,
++            layer.hc_eps,
++            layer.hc_eps,
++            2.0,
++            layer.hc_sinkhorn_iters,
++            pre_prev.contiguous() if pre_prev is not None else None,
++            x,
++            post.contiguous().float() if has_post else None,
++            comb.contiguous().float() if has_post else None,
++            norm.weight.data,
++            norm.variance_epsilon,
++            residual_out=torch.empty_like(residual) if has_post else None,
++            w_preshuffle_bf16=True,
++            out_dtype=out_dtype,
++        )
++        mixes = HcMixes(next_pre, post_out.view(-1, 4), comb_out)
++        return new_residual, layer_input, mixes
+     new_residual, post_out, comb_out, layer_input, next_pre = flydsl_mega_mhc(
+         residual,
+         hc_fn,
+diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
+index c1b3ec4..a3b6567 100644
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -454,17 +454,25 @@ _wo_a_fp8_mxscale_fused_invrope = None
+ _wo_a_fp8_mxscale_prequant = None
+ _wo_a_weight_scale_to_e8m0 = None
+ _hip = None
++# gfx950 V4.1 decode / verify: the attention kernel also does the inverse RoPE and the
++# block32 wo_a mxfp8 quant (aiter fused_norm_rope_attn_rope_cast).
++_FUSED_ATTN_WO_A = False
+ if _is_hip:
+     from sglang.srt.models.deepseek_common.amd import deepseek_v4_hip as _hip
+     from sglang.srt.models.deepseek_common.amd.deepseek_v4_wo_a_fp8 import (
++        WO_A_MXFP8_BLOCK32,
++        _wo_a_bmm,
+         apply_wo_a_fp8_mxscale,
+         apply_wo_a_fp8_mxscale_fused_invrope,
+         apply_wo_a_fp8_mxscale_prequant,
+         is_wo_a_fp8_fused_invrope_supported,
+         is_wo_a_fp8_mxscale_supported,
++        wo_a_fp8_block,
+         wo_a_weight_scale_to_e8m0,
+     )
+ 
++    _FUSED_ATTN_WO_A = envs.SGLANG_HIP_DSV41_FUSED_ATTN_WO_A.get()
++
+     if is_wo_a_fp8_mxscale_supported():
+         _wo_a_fp8_mxscale = apply_wo_a_fp8_mxscale
+         _wo_a_weight_scale_to_e8m0 = wo_a_weight_scale_to_e8m0
+@@ -2971,6 +2979,7 @@ class MQALayer(MqaAttentionBase):
+             )
+         else:
+             attn_q = q_padded if q_padded is not None else q
++            wo_a_rope = self._fused_attn_wo_a_rope(positions, forward_batch, q_padded)
+             save_kv_cache = False
+             if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
+                 assert q_rope_freqs is None, "the breakable-graph op takes a roped q"
+@@ -3010,8 +3019,10 @@ class MQALayer(MqaAttentionBase):
+                     # HIP only, for the same reason as rope_kwargs above
+                     **({} if inv_rope is None else {"inv_rope": inv_rope}),
+                     **({} if q_rope_freqs is None else {"q_rope_freqs": q_rope_freqs}),
++                    **({} if wo_a_rope is None else {"wo_a_rope": wo_a_rope}),
+                 )
+-            o = o[:, tp_slice, :]
++            if not isinstance(o, tuple):
++                o = o[:, tp_slice, :]
+         o = self._project_wo_a(
+             o,
+             positions=positions,
+@@ -3021,7 +3032,41 @@ class MQALayer(MqaAttentionBase):
+         )
+         return self._project_wo_b(o, defer_all_reduce)
+ 
++    def _fused_attn_wo_a_rope(self, positions, forward_batch, q_padded):
++        """(cos, sin, positions) for the attention to return the block32 wo_a mxfp8
++        operands itself, or None to keep the bf16 output and the separate front end."""
++        mode = forward_batch.forward_mode
++        if not (
++            _FUSED_ATTN_WO_A
++            and q_padded is None
++            and self.wo_a_fp8
++            and _wo_a_fp8_mxscale_fused_invrope is not None
++            and (mode.is_decode() or mode.is_target_verify())
++            and not is_in_breakable_cuda_graph()
++        ):
++            return None
++        if not hasattr(self, "_fused_attn_wo_a_ok"):
++            self._fused_attn_wo_a_ok = (
++                wo_a_fp8_block(self.wo_a.weight, self.wo_a.weight_scale_inv)
++                == WO_A_MXFP8_BLOCK32
++            )
++        if not self._fused_attn_wo_a_ok:
++            return None
++        cos_c, sin_c = _freqs_cis_to_cos_sin(
++            self.freqs_cis, torch.bfloat16, positions.device
++        )
++        return cos_c, sin_c, positions
++
+     def _project_wo_a(self, o, *, positions, forward_batch, inv_rope, wo_a_quant_freqs):
++        if isinstance(o, tuple) and wo_a_quant_freqs is None:
++            # the attention already returned the inverse-RoPE'd block32 mxfp8 operands
++            G = self.n_local_groups
++            return _wo_a_bmm(
++                o[0],
++                self.wo_a.weight.view(G, self.o_lora_rank, -1),
++                o[1],
++                self.wo_a.weight_scale_inv.data,
++            )
+         if wo_a_quant_freqs is not None:
+             # the decode already returned the wo_a mxfp8 (codes, scales)
+             G = self.n_local_groups

@@ -12,7 +12,7 @@
 #   TAG1=TP4-v0521 TAG2=TP4-v0521-rep2 ./chain_repeat.sh
 set -uo pipefail
 
-H=/home/jacchang/SGLang-benchmarks/Agentic
+H=/home/jacchang/SGLang-benchmarks/Agentic/GLM5.3-Flash
 L=/home/jacchang/SGLang-benchmarks/_run_logs
 TAG1="${TAG1:?set TAG1, the tag of the sweep to wait for}"
 TAG2="${TAG2:?set TAG2, the tag for the repeat}"

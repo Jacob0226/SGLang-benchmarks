@@ -87,7 +87,7 @@ NUMA_BALANCING_FILE=/proc/sys/kernel/numa_balancing
 numa_balancing_state() { cat "$NUMA_BALANCING_FILE" 2>/dev/null || echo n/a; }
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BENCH_HOME="${BENCH_HOME:-$(dirname "$HERE")}"
+BENCH_HOME="${BENCH_HOME:-$(dirname "$(dirname "$HERE")")}"
 IX="${IX:-/home/jacchang/InferenceX}"
 
 PLATFORM=""
