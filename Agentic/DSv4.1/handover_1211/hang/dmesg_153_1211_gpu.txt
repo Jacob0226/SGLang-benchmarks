@@ -1,0 +1,2 @@
+# node 153, sudo dmesg -T taken 2026-12-11 ~16:50 Taipei; buffer covers Mon Dec  7 09:43:22 2026 to Fri Dec 11 08:58:27 2026 (kernel log time, UTC)
+# kept: amdgpu / kfd / xgmi / reset / fault lines and hung-task blocks; 0 amdgpu/kfd lines in total

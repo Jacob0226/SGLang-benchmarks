@@ -13,10 +13,11 @@ RESULT_DIR=${RESULT_DIR:?RESULT_DIR}
 RESULT_FILENAME=${RESULT_FILENAME:?RESULT_FILENAME}
 DURATION=${DURATION:-3600}
 INFX=${INFX:-/home/jacchang/InferenceX}
-RUNTIME_ROOT=${RUNTIME_ROOT:-/shared_nfs/jacchang/agentx-runtime-dsv41-$(hostname -s)}
+RUNTIME_ROOT=${RUNTIME_ROOT:?RUNTIME_ROOT (set by ix_agentx_dsv41flash.sh)}
 MODEL=deepseek-ai/DeepSeek-V4.1-Flash
 MODEL_PATH=${MODEL_PATH:-/shared_nfs/models/deepseek-ai/DeepSeek-V4.1-Flash}
-export HF_HOME=${HF_HOME:-/shared_nfs/hf_cache} HF_HUB_CACHE=${HF_HUB_CACHE:-${HF_HOME:-/shared_nfs/hf_cache}/hub}
+[ -d /shared_nfs/hf_cache ] && _hf=/shared_nfs/hf_cache || _hf=$HOME/.cache/huggingface
+export HF_HOME=${HF_HOME:-$_hf} HF_HUB_CACHE=${HF_HUB_CACHE:-${HF_HOME:-$_hf}/hub}
 source "$INFX/benchmarks/runtime_settings.sh"
 unset SGLANG_TORCH_PROFILER_DIR VLLM_TORCH_PROFILER_DIR
 export IS_MULTINODE=false REQUIRE_POWER=0 ENABLE_AGENTX_POWER=0 AIPERF_EXPERIMENTAL_FAST=0

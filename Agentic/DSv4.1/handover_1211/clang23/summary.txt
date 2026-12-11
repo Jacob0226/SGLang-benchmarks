@@ -1,0 +1,20 @@
+clang22: AMD clang version 22.0.0git (https://github.com/RadeonOpenCompute/llvm-project roc-7.2.4 26084 f58b06dce1f9c15707c5f808fd002e18c2accf7e)
+  ; NumVgprs: 239
+  ; NumAgprs: 0
+  ; TotalNumVgprs: 239
+  ; ScratchSize: 0
+  ; Occupancy: 2
+      .private_segment_fixed_size: 0
+      .sgpr_count:     60
+      .vgpr_count:     239
+      .vgpr_spill_count: 0
+clang23: AMD clang version 23.0.0git (https://github.com/ROCm/llvm-project.git 8f497e0992fb7513f7f78a6f6b6f1056c375e961)
+  ; NumVgprs: 256
+  ; NumAgprs: 31
+  ; TotalNumVgprs: 287
+  ; ScratchSize: 0
+  ; Occupancy: 1
+      .private_segment_fixed_size: 0
+      .sgpr_count:     60
+      .vgpr_count:     287
+      .vgpr_spill_count: 0

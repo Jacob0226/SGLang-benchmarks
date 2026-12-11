@@ -5,6 +5,10 @@
 # writes $RESULT_DIR/READY once the router is healthy and stays up until the driver stops it.
 #
 # ---- Environment (as of 2026-12-11; setup_sglang_stack.sh rebuilds it in /sgl-workspace) ---------------------------
+# Without Jacob's NFS, setup_sglang_stack.sh takes the same trees from the Jacob0226/sglang and Jacob0226/aiter
+# branches dsv41-agentx-mi355x-1211, FlyDSL from PyPI, the router from build_router.sh, and the clang 22 .so from
+# local/ if one was built (HANDOVER-1211.md section 2). Jacob's NFS is /shared_nfs/jacchang/dsv41_1125 on the Crusoe
+# nodes crsuse2-m2m-v3-150..153 only.
 # 12-11 changes on top of the 12-09 text below: SGLang also gets patches/0004 (wo_a fused quant, prefill fused
 # attention, DSpark draft fp8 wo_a / greedy draft / markov fold, radix bytes key) and patches/0005 (q norm + K store
 # fused, flag QNORM_KSTORE, off by default). Aiter runs from /sgl-workspace/aiter_dsv41 = aiter_86f6e +
@@ -35,15 +39,15 @@
 #          commit of sglang_56082 + patches/0001-0003, python/ identical to the run tree) and Jacob0226/aiter
 #          dsv41-agentx-mi355x-1209 (86f6e5161 + patches/aiter/0001).
 # Router:  sglang_router 0.3.2 from kk's tree (request-id / routed_dp_rank routing), /sgl-workspace/pydeps_router_rdr
-#          (wheel /shared_nfs/jacchang/dsv41_1125/kk_router_wheel_rdr/).
+#          (built by build_router.sh from kkHuang-amd/sglang kk/dsv41-1123 @ 88894091e9, sgl-model-gateway/).
 # Mono:    not used (sgl-amd-mono 48b650e is in the image, no --enable-amd-monokernel).
 # Client:  InferenceX benchmark_lib.sh (~/InferenceX bee3405ca), aiperf scenario inferencex-agentx-mvp, golden AL 3.51.
-# Model:   /shared_nfs/models/deepseek-ai/DeepSeek-V4.1-Flash (FP4).
+# Model:   Hugging Face deepseek-ai/DeepSeek-V4.1-Flash (FP4), path in MODEL_PATH.
 # Nodes:   crsuse2-m2m-v3-150..153, 8 x MI355X, DEP8, one lane a node.
 #
 # ---- Per-concurrency settings ---------------------------------------------------------------------------------------
 # 12-10 best, 3600 s, golden AL, the defaults of this script (EPLB on at c256-c512, HiCache off at c512 only):
-#   conc  PDI   HiCache  TTT/GPU / P90 Int   run (/shared_nfs/jacchang/dsv41_1125/results_dep8/)
+#   conc  PDI   HiCache  TTT/GPU / P90 Int   run (copies in handover_1211/results/)
 #    256   96   on       212,982 / 221.3     exp_c256_pdi96_k12_eplbgate_shadercopy_p2moe_p8_aiterp3_hicache
 #    384   80   on       291,083 / 194.0     exp_c384_pdi80_k12_eplbgate_shadercopy_p2moe_p8_aiterp3_hicache_r2
 #    512   48   off      374,619 / 162.4     exp_c512_pdi48_k12_eplbgate_shadercopy_p2moe_p8_aiterp3_nohicache
@@ -93,7 +97,8 @@ export HIP_VISIBLE_DEVICES=${GPUS:-0,1,2,3,4,5,6,7}
 unset ROCR_VISIBLE_DEVICES SGLANG_OPT_DSV41_OPUS_PREFILL SGLANG_SIMULATE_ACC_LEN SGLANG_TORCH_PROFILER_DIR
 export PYTHONPATH=$FLYDSL_DIR:$SRC:$MORI:$AITER
 export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1
-export HF_HOME=${HF_HOME:-/shared_nfs/hf_cache} HF_HUB_CACHE=${HF_HUB_CACHE:-${HF_HOME:-/shared_nfs/hf_cache}/hub}
+[ -d /shared_nfs/hf_cache ] && _hf=/shared_nfs/hf_cache || _hf=$HOME/.cache/huggingface
+export HF_HOME=${HF_HOME:-$_hf} HF_HUB_CACHE=${HF_HUB_CACHE:-${HF_HOME:-$_hf}/hub}
 
 # Platform
 export TRITON_HIP_USE_ASYNC_COPY=0 ROCM_QUICK_REDUCE_QUANTIZATION=INT8 AITER_BF16_FP8_MOE_BOUND=0

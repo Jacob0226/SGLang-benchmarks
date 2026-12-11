@@ -1,0 +1,11 @@
+# 20 min c512 PDI48 A/B (DURATION=1200), tools/window_metrics.py: TTT/GPU / P90 Int over the first 10 / 15 / 20 min of the window
+# pairs ran on the same node, off arm first; a missing 20m column means the window ended just under 20 min
+exp_c512_pdi48_p8_aiterp3_nohicache_k3_20m_n152: 10m 263,981/157.1  15m 308,129/160.1  20m 326,974/161.4  [kicked: 2026-12-11T02:26:57+00:00 kick=1 stall=23s last=2026-12-11 0]
+exp_c512_pdi48_p9_qnorm_off_20m: 10m 279,073/156.7  15m 314,663/158.7  20m 327,718/159.6  [kicked: 2026-12-11T05:43:31+00:00 kick=1 stall=22s last=2026-12-11 0]
+exp_c512_pdi48_p9_qnorm_on_20m: 10m 280,402/158.8  15m 314,958/161.6  20m 327,145/161.5  [kicked: 2026-12-11T06:23:47+00:00 kick=1 stall=23s last=2026-12-11 0]
+exp_c512_pdi48_p10_dsparkmhc_off_20m: 10m 280,841/158.7  15m 315,464/161.4
+exp_c512_pdi48_p10_dsparkmhc_on_20m: 10m 280,652/159.5  15m 316,389/161.6  20m 327,905/161.8  [kicked: 2026-12-11T07:31:29+00:00 kick=1 stall=24s last=2026-12-11 0]
+exp_c512_pdi48_p11_alloff_20m: 10m 277,476/156.8  15m 311,976/159.6  20m 330,675/160.8
+exp_c512_pdi48_p11_allon_20m: 10m 281,105/159.5  15m 318,020/161.5
+exp_c512_pdi48_p12_launch_off_20m: 10m 281,313/160.5  15m 316,964/163.0  20m 335,882/164.6
+exp_c512_pdi48_p12_launch_on_20m: 10m 280,204/159.8  15m 317,558/162.8  20m 334,350/163.8

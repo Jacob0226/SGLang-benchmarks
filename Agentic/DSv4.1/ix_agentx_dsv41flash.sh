@@ -41,7 +41,9 @@ BENCH_HOME=${BENCH_HOME:-$(dirname "$(dirname "$HERE")")}
 MODEL_PATH=${MODEL_PATH:-/shared_nfs/models/deepseek-ai/DeepSeek-V4.1-Flash}
 IX=${IX:-$HOME/InferenceX}
 # One aiperf runtime a node: the client rebuilds its venv every run (see agentx_client.sh).
-RUNTIME_ROOT=${RUNTIME_ROOT:-/shared_nfs/$USER/agentx-runtime-dsv41-$(hostname -s)}
+# Without Jacob's /shared_nfs, everything (runtime, dry-run scratch) lives under BENCH_HOME; set MODEL_PATH too.
+if [ -w "/shared_nfs/$USER" ]; then SCRATCH=/shared_nfs/$USER; else SCRATCH=$BENCH_HOME/scratch; mkdir -p "$SCRATCH"; fi
+RUNTIME_ROOT=${RUNTIME_ROOT:-$SCRATCH/agentx-runtime-dsv41-$(hostname -s)}
 SGLANG_IMAGE=${SGLANG_IMAGE:-rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261202}
 SGLANG_CONTAINER=${SGLANG_CONTAINER:-${USER}_dsv41_1203}
 ATOM_IMAGE=${ATOM_IMAGE:-rocm/atom-dev:nightly_202612050750}
@@ -150,7 +152,8 @@ ensure_container() {  # name image [extra docker run args]
   log "creating container $name from $image"
   docker rm -f "$name" > /dev/null 2>&1
   # The scripts, results and InferenceX must be visible at the same paths inside.
-  local mounts=(-v /shared_nfs:/shared_nfs) d
+  local mounts=() d
+  [ -d /shared_nfs ] && mounts+=(-v /shared_nfs:/shared_nfs)
   for d in "$HOME" "$BENCH_HOME" "$IX"; do
     case "$d/" in /shared_nfs/*|"$HOME"/?*) continue ;; esac
     mounts+=(-v "$d:$d")
@@ -167,7 +170,7 @@ ensure_containers() {
   # The client always runs in the SGLang container.
   ensure_container "$SGLANG_CONTAINER" "$SGLANG_IMAGE" --shm-size=64g
   if [ "$FRAMEWORK" = sglang ]; then
-    docker exec "$SGLANG_CONTAINER" bash "$HERE/setup_sglang_stack.sh" || die "setup_sglang_stack.sh failed"
+    docker exec ${STACK_TAR:+-e STACK_TAR="$STACK_TAR"} "$SGLANG_CONTAINER" bash "$HERE/setup_sglang_stack.sh" || die "setup_sglang_stack.sh failed"
   elif [ "$FRAMEWORK" = atom ]; then
     # The image's ionic verbs provider does not speak the host driver's ABI; mount the host's, as ATOM's
     # atom/mesh/scripts/docker_start.sh nic_mount_flags does for ionic.
@@ -251,7 +254,7 @@ if [ "$DRY_RUN" = 1 ]; then
     printf '    %s %s\n' "${ENV_ARGS[@]}"
     if [ "$FRAMEWORK" = sglang ] && container_running "$SGLANG_CONTAINER" && \
        docker exec "$SGLANG_CONTAINER" test -d /sgl-workspace/sglang_dsv41; then
-      tmp=$(mktemp -d /shared_nfs/$USER/tmp_dryrun.XXXX); chmod 777 "$tmp"
+      tmp=$(mktemp -d "$SCRATCH/tmp_dryrun.XXXX"); chmod 777 "$tmp"
       docker exec "${ENV_ARGS[@]}" -e RESULT_DIR="$tmp" -e DRY_RUN=1 "$SGLANG_CONTAINER" bash "$HERE/$RECIPE"
       rm -rf "$tmp"
     fi

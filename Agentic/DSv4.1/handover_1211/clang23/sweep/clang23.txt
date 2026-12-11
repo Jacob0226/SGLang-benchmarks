@@ -1,0 +1,10 @@
+[aiter] import [module_aiter_core] under /shared_nfs/jacchang/dsv41_1125/aiter_p2/aiter/jit/module_aiter_core.so
+     T  SWA128 us  topk512+SWA128 us
+    16       33.1               37.0
+    48       33.3               37.4
+    96       33.8               31.8
+   192       33.4               32.0
+   512       38.7               63.0
+  1024       70.9              171.7
+  4096      292.0              694.8
+ 16384     1086.1             2721.2

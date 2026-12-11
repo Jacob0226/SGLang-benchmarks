@@ -1,0 +1,162 @@
+# node 150, sudo dmesg -T taken 2026-12-11 ~16:50 Taipei; buffer covers Tue Dec  8 14:29:56 2026 to Fri Dec 11 08:58:43 2026 (kernel log time, UTC)
+# kept: amdgpu / kfd / xgmi / reset / fault lines and hung-task blocks; 22 amdgpu/kfd lines in total
+[Fri Dec 11 05:12:57 2026] workqueue: amdgpu_amdkfd_restore_userptr_worker [amdgpu] hogged CPU for >10000us 2048 times, consider switching to WQ_UNBOUND
+[Fri Dec 11 01:50:32 2026] INFO: task sglang::schedul:3627921 blocked for more than 122 seconds.
+[Fri Dec 11 01:50:32 2026]       Tainted: G           OE      6.8.12-322.crusoe.amd64-g275dd86317a7 #322.crusoe.amd64
+[Fri Dec 11 01:50:32 2026] "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.
+[Fri Dec 11 01:50:32 2026] task:sglang::schedul state:D stack:0     pid:3627921 tgid:3627921 ppid:3627580 flags:0x00000002
+[Fri Dec 11 01:50:32 2026] Call Trace:
+[Fri Dec 11 01:50:32 2026]  <TASK>
+[Fri Dec 11 01:50:32 2026]  __schedule+0x450/0x1730
+[Fri Dec 11 01:50:32 2026]  ? asm_sysvec_apic_timer_interrupt+0x1b/0x20
+[Fri Dec 11 01:50:32 2026]  schedule+0x33/0x110
+[Fri Dec 11 01:50:32 2026]  schedule_preempt_disabled+0x15/0x30
+[Fri Dec 11 01:50:32 2026]  __mutex_lock.constprop.0+0x42f/0x740
+[Fri Dec 11 01:50:32 2026]  __mutex_lock_slowpath+0x13/0x20
+[Fri Dec 11 01:50:32 2026]  mutex_lock+0x3c/0x50
+[Fri Dec 11 01:50:32 2026]  amdgpu_amdkfd_gpuvm_alloc_memory_of_gpu+0x803/0xbe0 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  ? down_write+0x12/0x80
+[Fri Dec 11 01:50:32 2026]  kfd_ioctl_alloc_memory_of_gpu+0x2f4/0x560 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  ? __check_object_size+0x6d/0x300
+[Fri Dec 11 01:50:32 2026]  kfd_ioctl+0x464/0x5e0 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  ? __pfx_kfd_ioctl_alloc_memory_of_gpu+0x10/0x10 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  __x64_sys_ioctl+0xa0/0xf0
+[Fri Dec 11 01:50:32 2026]  x64_sys_call+0x12a3/0x25a0
+[Fri Dec 11 01:50:32 2026]  do_syscall_64+0x7f/0x180
+[Fri Dec 11 01:50:32 2026]  ? __call_rcu_common+0x102/0x790
+[Fri Dec 11 01:50:32 2026]  ? __pfx_vm_area_free_rcu_cb+0x10/0x10
+[Fri Dec 11 01:50:32 2026]  ? call_rcu+0x34/0x50
+[Fri Dec 11 01:50:32 2026]  ? do_vmi_align_munmap+0x255/0x5b0
+[Fri Dec 11 01:50:32 2026]  ? __vm_munmap+0xc9/0x180
+[Fri Dec 11 01:50:32 2026]  ? arch_exit_to_user_mode_prepare.isra.0+0x1a/0xe0
+[Fri Dec 11 01:50:32 2026]  ? syscall_exit_to_user_mode+0x43/0x1e0
+[Fri Dec 11 01:50:32 2026]  ? do_syscall_64+0x8c/0x180
+[Fri Dec 11 01:50:32 2026]  ? do_syscall_64+0x8c/0x180
+--
+[Fri Dec 11 01:50:32 2026] INFO: task sglang::schedul:3627922 blocked for more than 122 seconds.
+[Fri Dec 11 01:50:32 2026]       Tainted: G           OE      6.8.12-322.crusoe.amd64-g275dd86317a7 #322.crusoe.amd64
+[Fri Dec 11 01:50:32 2026] "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.
+[Fri Dec 11 01:50:32 2026] task:sglang::schedul state:D stack:0     pid:3627922 tgid:3627922 ppid:3627580 flags:0x00000002
+[Fri Dec 11 01:50:32 2026] Call Trace:
+[Fri Dec 11 01:50:32 2026]  <TASK>
+[Fri Dec 11 01:50:32 2026]  __schedule+0x450/0x1730
+[Fri Dec 11 01:50:32 2026]  ? asm_sysvec_apic_timer_interrupt+0x1b/0x20
+[Fri Dec 11 01:50:32 2026]  schedule+0x33/0x110
+[Fri Dec 11 01:50:32 2026]  schedule_preempt_disabled+0x15/0x30
+[Fri Dec 11 01:50:32 2026]  __mutex_lock.constprop.0+0x42f/0x740
+[Fri Dec 11 01:50:32 2026]  __mutex_lock_slowpath+0x13/0x20
+[Fri Dec 11 01:50:32 2026]  mutex_lock+0x3c/0x50
+[Fri Dec 11 01:50:32 2026]  amdgpu_amdkfd_gpuvm_alloc_memory_of_gpu+0x803/0xbe0 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  ? down_write+0x12/0x80
+[Fri Dec 11 01:50:32 2026]  kfd_ioctl_alloc_memory_of_gpu+0x2f4/0x560 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  ? do_vmi_align_munmap+0x255/0x5b0
+[Fri Dec 11 01:50:32 2026]  ? __check_object_size+0x6d/0x300
+[Fri Dec 11 01:50:32 2026]  kfd_ioctl+0x464/0x5e0 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  ? __pfx_kfd_ioctl_alloc_memory_of_gpu+0x10/0x10 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  __x64_sys_ioctl+0xa0/0xf0
+[Fri Dec 11 01:50:32 2026]  x64_sys_call+0x12a3/0x25a0
+[Fri Dec 11 01:50:32 2026]  do_syscall_64+0x7f/0x180
+[Fri Dec 11 01:50:32 2026]  ? syscall_exit_to_user_mode+0x43/0x1e0
+[Fri Dec 11 01:50:32 2026]  ? do_syscall_64+0x8c/0x180
+[Fri Dec 11 01:50:32 2026]  ? ksys_mmap_pgoff+0x4a/0x270
+[Fri Dec 11 01:50:32 2026]  ? arch_exit_to_user_mode_prepare.isra.0+0x1a/0xe0
+[Fri Dec 11 01:50:32 2026]  ? syscall_exit_to_user_mode+0x43/0x1e0
+[Fri Dec 11 01:50:32 2026]  ? do_syscall_64+0x8c/0x180
+[Fri Dec 11 01:50:32 2026]  ? __fput+0x160/0x2e0
+[Fri Dec 11 01:50:32 2026]  ? kmem_cache_free+0x458/0x480
+--
+[Fri Dec 11 01:50:32 2026] INFO: task sglang::schedul:3627927 blocked for more than 122 seconds.
+[Fri Dec 11 01:50:32 2026]       Tainted: G           OE      6.8.12-322.crusoe.amd64-g275dd86317a7 #322.crusoe.amd64
+[Fri Dec 11 01:50:32 2026] "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.
+[Fri Dec 11 01:50:32 2026] task:sglang::schedul state:D stack:0     pid:3627927 tgid:3627927 ppid:3627580 flags:0x00000002
+[Fri Dec 11 01:50:32 2026] Call Trace:
+[Fri Dec 11 01:50:32 2026]  <TASK>
+[Fri Dec 11 01:50:32 2026]  __schedule+0x450/0x1730
+[Fri Dec 11 01:50:32 2026]  ? _raw_spin_unlock+0xe/0x40
+[Fri Dec 11 01:50:32 2026]  ? amdgpu_vm_update_stats_locked+0x36/0x270 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  ? _raw_spin_unlock+0xe/0x40
+[Fri Dec 11 01:50:32 2026]  schedule+0x33/0x110
+[Fri Dec 11 01:50:32 2026]  schedule_preempt_disabled+0x15/0x30
+[Fri Dec 11 01:50:32 2026]  __mutex_lock.constprop.0+0x42f/0x740
+[Fri Dec 11 01:50:32 2026]  __mutex_lock_slowpath+0x13/0x20
+[Fri Dec 11 01:50:32 2026]  mutex_lock+0x3c/0x50
+[Fri Dec 11 01:50:32 2026]  amdgpu_amdkfd_gpuvm_alloc_memory_of_gpu+0x803/0xbe0 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  ? down_write+0x12/0x80
+[Fri Dec 11 01:50:32 2026]  kfd_ioctl_alloc_memory_of_gpu+0x2f4/0x560 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  ? __check_object_size+0x6d/0x300
+[Fri Dec 11 01:50:32 2026]  kfd_ioctl+0x464/0x5e0 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  ? __pfx_kfd_ioctl_alloc_memory_of_gpu+0x10/0x10 [amdgpu]
+[Fri Dec 11 01:50:32 2026]  __x64_sys_ioctl+0xa0/0xf0
+[Fri Dec 11 01:50:32 2026]  x64_sys_call+0x12a3/0x25a0
+[Fri Dec 11 01:50:32 2026]  do_syscall_64+0x7f/0x180
+[Fri Dec 11 01:50:32 2026]  ? __vm_munmap+0xc9/0x180
+[Fri Dec 11 01:50:32 2026]  ? arch_exit_to_user_mode_prepare.isra.0+0x1a/0xe0
+[Fri Dec 11 01:50:32 2026]  ? syscall_exit_to_user_mode+0x43/0x1e0
+[Fri Dec 11 01:50:32 2026]  ? do_syscall_64+0x8c/0x180
+[Fri Dec 11 01:50:32 2026]  ? __vm_munmap+0xc9/0x180
+[Fri Dec 11 01:50:32 2026]  ? arch_exit_to_user_mode_prepare.isra.0+0x1a/0xe0
+[Fri Dec 11 01:50:32 2026]  ? syscall_exit_to_user_mode+0x43/0x1e0
+--
+[Fri Dec 11 01:56:41 2026] INFO: task sglang::schedul:3627922 blocked for more than 122 seconds.
+[Fri Dec 11 01:56:41 2026]       Tainted: G           OE      6.8.12-322.crusoe.amd64-g275dd86317a7 #322.crusoe.amd64
+[Fri Dec 11 01:56:41 2026] "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.
+[Fri Dec 11 01:56:41 2026] task:sglang::schedul state:D stack:0     pid:3627922 tgid:3627922 ppid:3627580 flags:0x00004002
+[Fri Dec 11 01:56:41 2026] Call Trace:
+[Fri Dec 11 01:56:41 2026]  <TASK>
+[Fri Dec 11 01:56:41 2026]  __schedule+0x450/0x1730
+[Fri Dec 11 01:56:41 2026]  ? asm_sysvec_apic_timer_interrupt+0x1b/0x20
+[Fri Dec 11 01:56:41 2026]  schedule+0x33/0x110
+[Fri Dec 11 01:56:41 2026]  schedule_preempt_disabled+0x15/0x30
+[Fri Dec 11 01:56:41 2026]  __mutex_lock.constprop.0+0x42f/0x740
+[Fri Dec 11 01:56:41 2026]  ? drm_gem_handle_create_tail+0xfd/0x180
+[Fri Dec 11 01:56:41 2026]  __mutex_lock_slowpath+0x13/0x20
+[Fri Dec 11 01:56:41 2026]  mutex_lock+0x3c/0x50
+[Fri Dec 11 01:56:41 2026]  amdgpu_amdkfd_gpuvm_alloc_memory_of_gpu+0x803/0xbe0 [amdgpu]
+[Fri Dec 11 01:56:41 2026]  ? down_write+0x12/0x80
+[Fri Dec 11 01:56:41 2026]  kfd_ioctl_alloc_memory_of_gpu+0x2f4/0x560 [amdgpu]
+[Fri Dec 11 01:56:41 2026]  ? __check_object_size+0x6d/0x300
+[Fri Dec 11 01:56:41 2026]  kfd_ioctl+0x464/0x5e0 [amdgpu]
+[Fri Dec 11 01:56:41 2026]  ? __pfx_kfd_ioctl_alloc_memory_of_gpu+0x10/0x10 [amdgpu]
+[Fri Dec 11 01:56:41 2026]  __x64_sys_ioctl+0xa0/0xf0
+[Fri Dec 11 01:56:41 2026]  x64_sys_call+0x12a3/0x25a0
+[Fri Dec 11 01:56:41 2026]  do_syscall_64+0x7f/0x180
+[Fri Dec 11 01:56:41 2026]  ? arch_exit_to_user_mode_prepare.isra.0+0x1a/0xe0
+[Fri Dec 11 01:56:41 2026]  ? syscall_exit_to_user_mode+0x43/0x1e0
+[Fri Dec 11 01:56:41 2026]  ? do_syscall_64+0x8c/0x180
+[Fri Dec 11 01:56:41 2026]  ? arch_exit_to_user_mode_prepare.isra.0+0x1a/0xe0
+[Fri Dec 11 01:56:41 2026]  ? irqentry_exit_to_user_mode+0x38/0x1e0
+[Fri Dec 11 01:56:41 2026]  ? irqentry_exit+0x43/0x50
+[Fri Dec 11 01:56:41 2026]  entry_SYSCALL_64_after_hwframe+0x78/0x80
+[Fri Dec 11 01:56:41 2026] RIP: 0033:0x792adfba307d
+--
+[Fri Dec 11 03:00:10 2026] INFO: task sglang::schedul:3721083 blocked for more than 122 seconds.
+[Fri Dec 11 03:00:10 2026]       Tainted: G           OE      6.8.12-322.crusoe.amd64-g275dd86317a7 #322.crusoe.amd64
+[Fri Dec 11 03:00:10 2026] "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.
+[Fri Dec 11 03:00:10 2026] task:sglang::schedul state:D stack:0     pid:3721083 tgid:3721083 ppid:3720798 flags:0x00000002
+[Fri Dec 11 03:00:10 2026] Call Trace:
+[Fri Dec 11 03:00:10 2026]  <TASK>
+[Fri Dec 11 03:00:10 2026]  __schedule+0x450/0x1730
+[Fri Dec 11 03:00:10 2026]  ? asm_sysvec_apic_timer_interrupt+0x1b/0x20
+[Fri Dec 11 03:00:10 2026]  schedule+0x33/0x110
+[Fri Dec 11 03:00:10 2026]  schedule_preempt_disabled+0x15/0x30
+[Fri Dec 11 03:00:10 2026]  __mutex_lock.constprop.0+0x42f/0x740
+[Fri Dec 11 03:00:10 2026]  __mutex_lock_slowpath+0x13/0x20
+[Fri Dec 11 03:00:10 2026]  mutex_lock+0x3c/0x50
+[Fri Dec 11 03:00:10 2026]  amdgpu_amdkfd_gpuvm_alloc_memory_of_gpu+0x803/0xbe0 [amdgpu]
+[Fri Dec 11 03:00:10 2026]  ? down_write+0x12/0x80
+[Fri Dec 11 03:00:10 2026]  kfd_ioctl_alloc_memory_of_gpu+0x2f4/0x560 [amdgpu]
+[Fri Dec 11 03:00:10 2026]  ? __check_object_size+0x6d/0x300
+[Fri Dec 11 03:00:10 2026]  kfd_ioctl+0x464/0x5e0 [amdgpu]
+[Fri Dec 11 03:00:10 2026]  ? __pfx_kfd_ioctl_alloc_memory_of_gpu+0x10/0x10 [amdgpu]
+[Fri Dec 11 03:00:10 2026]  __x64_sys_ioctl+0xa0/0xf0
+[Fri Dec 11 03:00:10 2026]  x64_sys_call+0x12a3/0x25a0
+[Fri Dec 11 03:00:10 2026]  do_syscall_64+0x7f/0x180
+[Fri Dec 11 03:00:10 2026]  ? arch_exit_to_user_mode_prepare.isra.0+0x1a/0xe0
+[Fri Dec 11 03:00:10 2026]  ? syscall_exit_to_user_mode+0x43/0x1e0
+[Fri Dec 11 03:00:10 2026]  ? do_syscall_64+0x8c/0x180
+[Fri Dec 11 03:00:10 2026]  ? do_vmi_align_munmap+0x255/0x5b0
+[Fri Dec 11 03:00:10 2026]  ? __vm_munmap+0xc9/0x180
+[Fri Dec 11 03:00:10 2026]  ? arch_exit_to_user_mode_prepare.isra.0+0x1a/0xe0
+[Fri Dec 11 03:00:10 2026]  ? syscall_exit_to_user_mode+0x43/0x1e0
+[Fri Dec 11 03:00:10 2026]  ? do_syscall_64+0x8c/0x180
+[Fri Dec 11 03:00:10 2026]  ? arch_exit_to_user_mode_prepare.isra.0+0x1a/0xe0

@@ -36,3 +36,6 @@ tools/.kill_sglang_inner.sh
 # NFS silly-rename leftovers: atomically replacing a file that a running
 # script still has open leaves one of these behind until the process exits.
 .nfs*
+
+# DSV4.1 handover: files a user builds locally (clang 22 attention .so, aiter source for it)
+Agentic/DSv4.1/local/
