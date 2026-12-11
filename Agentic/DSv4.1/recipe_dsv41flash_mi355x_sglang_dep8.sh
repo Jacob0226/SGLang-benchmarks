@@ -4,7 +4,11 @@
 # front of the 8 DP ranks. Started by ix_agentx_dsv41flash.sh --framework sglang inside the SGLang container; it
 # writes $RESULT_DIR/READY once the router is healthy and stays up until the driver stops it.
 #
-# ---- Environment (as of 2026-12-09; setup_sglang_stack.sh rebuilds it in /sgl-workspace) ---------------------------
+# ---- Environment (as of 2026-12-11; setup_sglang_stack.sh rebuilds it in /sgl-workspace) ---------------------------
+# 12-11 changes on top of the 12-09 text below: SGLang also gets patches/0004 (wo_a fused quant, prefill fused
+# attention, DSpark draft fp8 wo_a / greedy draft / markov fold, radix bytes key) and patches/0005 (q norm + K store
+# fused, flag QNORM_KSTORE, off by default). Aiter runs from /sgl-workspace/aiter_dsv41 = aiter_86f6e +
+# patches/aiter/0002-0003 with the clang 22 build of module_fused_norm_rope_attn_rope_cast.so (setup_sglang_stack.sh).
 # Image:   rocm/sgl-dev:v1.0.0-rocm10-mi35x-20261202
 #          (sha256:9e8f3e796f74a82df24565fd7ae7a85219664a2fd06ed397fa02d96f8d6de674; ROCm 10.0.0, torch 2.11.0+rocm10.0.0,
 #          triton 3.8.0+git669b31ac). The image's own sglang / aiter / flydsl are NOT used: PYTHONPATH below puts
@@ -38,8 +42,13 @@
 # Nodes:   crsuse2-m2m-v3-150..153, 8 x MI355X, DEP8, one lane a node.
 #
 # ---- Per-concurrency settings ---------------------------------------------------------------------------------------
-# 3600 s windows, golden AL, defaults of this script (K1K2 on; c256 / c384 were measured before shader copies became
-# the default), tok/s/GPU (result json per_gpu.total_tput_tps) / P90 interactivity:
+# 12-10 best, 3600 s, golden AL, the defaults of this script (EPLB on at c256-c512, HiCache off at c512 only):
+#   conc  PDI   HiCache  TTT/GPU / P90 Int   run (/shared_nfs/jacchang/dsv41_1125/results_dep8/)
+#    256   96   on       212,982 / 221.3     exp_c256_pdi96_k12_eplbgate_shadercopy_p2moe_p8_aiterp3_hicache
+#    384   80   on       291,083 / 194.0     exp_c384_pdi80_k12_eplbgate_shadercopy_p2moe_p8_aiterp3_hicache_r2
+#    512   48   off      374,619 / 162.4     exp_c512_pdi48_k12_eplbgate_shadercopy_p2moe_p8_aiterp3_nohicache
+#                                            (4 more 1 h runs: 373,527-374,674 / 161.4-162.4)
+# 12-09 results (before patches/0004, aiter_dsv41 and NO_HICACHE), tok/s/GPU / P90 interactivity:
 #   conc  PDI   result                    alternatives
 #    256   96   209,313 / 209.5           PDI64 207,948 / 189.3 (+ fp8 draft lm_head); K1K2 off: PDI64 208,456 / 188.5
 #    384   80   282,010 / 182.0           PDI64 287,608 / 172.7 (+ fp8 draft lm_head); K1K2 off: PDI64 286,272 / 169.5
@@ -58,22 +67,26 @@ ROUTER_METRICS_PORT=$((PORT + 10000))
 MODEL=deepseek-ai/DeepSeek-V4.1-Flash
 W=/sgl-workspace
 SRC=${SRC:-$W/sglang_dsv41/python}
-AITER=${AITER:-$W/aiter_86f6e}
+AITER=${AITER:-$W/aiter_dsv41}
 FLYDSL_DIR=${FLYDSL_DIR:-$W/pydeps_fly055}
 ROUTER_DIR=${ROUTER_DIR:-$W/pydeps_router_rdr}
 MORI=${MORI:-$W/mori}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 DEF_EPLB=0
+DEF_HICACHE=1
 case "$CONC" in
-  256) DEF_PDI=96 ;;
-  384) DEF_PDI=80 ;;
-  512) DEF_PDI=48; DEF_EPLB=1 ;;
+  256) DEF_PDI=96; DEF_EPLB=1 ;;
+  384) DEF_PDI=80; DEF_EPLB=1 ;;
+  # c512's 1 h working set (~48M tokens a rank) fits the 84.5M-token device pool; HiCache only adds write_back
+  # waits before prefill (374,619 / 162.4 off vs 367,400 / 153.1 on). c256 / c384 were not measured with it off.
+  512) DEF_PDI=48; DEF_EPLB=1; DEF_HICACHE=0 ;;
   1024) DEF_PDI=8 ;;
   *) DEF_PDI=48; echo "CONC $CONC has no measured PDI; using 48" ;;
 esac
 PDI=${PDI:-$DEF_PDI}
 EPLB=${EPLB:-$DEF_EPLB}
+HICACHE=${HICACHE:-$DEF_HICACHE}
 
 # ---- environment -------------------------------------------------------------------------------------------------
 export HIP_VISIBLE_DEVICES=${GPUS:-0,1,2,3,4,5,6,7}
@@ -120,6 +133,14 @@ export SGLANG_HIP_DSV41_INDEX_K_PAGE8=1 SGLANG_OPT_HIP_FLYDSL_MXFP8=1
 export SGLANG_HIP_DSV41_MEGA_MHC_HIP=${K12:-1} SGLANG_HIP_DSV41_FUSED_ATTN_WO_A=${K12:-1}
 # K3 (patches/0002) is off: no gain (20 min 318,817 vs 317,590) and its only c512 run hung after 23 min.
 export SGLANG_HIP_DSV41_TOPK_CSR_CACHE=0
+# patches/0004 (12-10). wo_a GEMM writes MXFP8 directly; prefill uses the fused attention kernel like decode
+# (prefill pass 277.6 ms vs ATOM 277.4 with the clang 22 .so); DSpark draft: fp8 wo_a, greedy draft, markov fold
+# (no measurable gain, kept since not worse). 1 h c512 with all of them 369,762 / 153.0 vs 368,966 / 151.4.
+export SGLANG_HIP_DSV41_WO_A_FUSED_QUANT=1 SGLANG_HIP_DSV41_FUSED_ATTN_WO_A_PREFILL=1
+export SGLANG_HIP_DSV41_DRAFT_WO_A_FP8=1 SGLANG_DSPARK_USE_GREEDY_DRAFT=1 SGLANG_HIP_DSV41_MARKOV_FOLD=1
+# patches/0005 (12-11): q norm and K store in one launch a layer. 20 min c512: P90 Int +1.2-1.8%, TTT flat; not
+# yet in a 1 h best run, so off by default (QNORM_KSTORE=1 to use it).
+export SGLANG_HIP_DSV41_FUSED_QNORM_KSTORE=${QNORM_KSTORE:-0}
 # Without it HiCache's direct-backend DMA can stall a forward's metadata copies and hang DEP8.
 export SGLANG_ENABLE_MLP_SYNC_METADATA_FILL=1
 export SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=${DP_SPEC_COORD:-0}
@@ -140,6 +161,11 @@ if [ "$EPLB" = 1 ]; then
   export SGLANG_HIP_ROUTER_GATE_STATIC_EPLB=1
   OPT_ARGS=(--init-expert-location "${EPLB_MAP:-$HERE/eplb/c512_map_all.pt}" --ep-num-redundant-experts 0)
 fi
+# A pinned host pool a rank, ~1.1 x ratio x the device pool (DSV4 HiCache rejects --hicache-size).
+if [ "$HICACHE" = 1 ]; then
+  OPT_ARGS+=(--enable-hierarchical-cache --hicache-ratio 0.8 --hicache-io-backend direct
+             --hicache-mem-layout page_first_direct --hicache-write-policy write_back)
+fi
 # /start_profile needs an admin key (helper: prof_trigger.sh in dsv41_1125).
 [ -n "${ADMIN_KEY:-}" ] && OPT_ARGS+=(--admin-api-key "$ADMIN_KEY")
 
@@ -158,9 +184,6 @@ SERVER_CMD=(
   --reasoning-parser auto --tool-call-parser auto --watchdog-timeout 3600 --enable-metrics
   --cuda-graph-backend-prefill disabled --enable-decoder-swa-bounded-replay
   --fp8-gemm-backend aiter --schedule-policy shortest-prefill-first
-  # A pinned host pool a rank, ~1.1 x ratio x the device pool (DSV4 HiCache rejects --hicache-size).
-  --enable-hierarchical-cache --hicache-ratio 0.8 --hicache-io-backend direct
-  --hicache-mem-layout page_first_direct --hicache-write-policy write_back
   --log-requests --log-requests-level 0 --log-requests-format json --log-requests-target "$RESULT_DIR/reqlog"
   "${OPT_ARGS[@]}"
 )
@@ -222,5 +245,5 @@ fi
 setsid "${ROUTER_CMD[@]}" > "$RESULT_DIR/router.log" 2>&1 &
 ROUTER_PID=$!
 wait_health "$PORT" "$ROUTER_PID" "$RESULT_DIR/router.log"
-echo "$(date -Is) READY router :$PORT server :$BACKEND_PORT pdi=$PDI eplb=$EPLB k12=${K12:-1}" | tee "$RESULT_DIR/READY"
+echo "$(date -Is) READY router :$PORT server :$BACKEND_PORT pdi=$PDI eplb=$EPLB hicache=$HICACHE k12=${K12:-1}" | tee "$RESULT_DIR/READY"
 wait "$SERVER_PID"

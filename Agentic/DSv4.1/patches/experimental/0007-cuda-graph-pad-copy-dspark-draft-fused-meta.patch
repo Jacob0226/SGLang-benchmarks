@@ -1,0 +1,274 @@
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.so' ../sglang_p11/python/sglang/kernels/ops/attention/dsv4/attn_glue_hip.py ../sglang_p12/python/sglang/kernels/ops/attention/dsv4/attn_glue_hip.py
+--- a/python/sglang/kernels/ops/attention/dsv4/attn_glue_hip.py	2026-12-08 03:10:50.022416102 +0000
++++ b/python/sglang/kernels/ops/attention/dsv4/attn_glue_hip.py	2026-12-11 07:07:27.270291796 +0000
+@@ -401,6 +401,49 @@
+ 
+ 
+ @triton.jit
++def _expand_block_rows_kernel(
++    seq_lens_ptr,
++    req_ptr,
++    seq_lens_out_ptr,
++    pos_out_ptr,
++    req_out_ptr,
++    n,
++    QO: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    mask = i < n
++    r = i // QO
++    sl = tl.load(seq_lens_ptr + r, mask=mask, other=0).to(tl.int32) + (i % QO)
++    tl.store(seq_lens_out_ptr + i, sl + 1, mask=mask)
++    tl.store(pos_out_ptr + i, sl, mask=mask)
++    tl.store(req_out_ptr + i, tl.load(req_ptr + r, mask=mask, other=0), mask=mask)
++
++
++def expand_block_rows(
++    seq_lens: torch.Tensor, req_pool_indices: torch.Tensor, qo_len: int
++) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Rows ``i * qo_len + j`` of a block of ``qo_len`` queries appended to each committed
++    prefix, in one launch: (seq_lens + 1 + j as int32, seq_lens + j as int32,
++    req_pool_indices repeated). The block's causal lengths, positions and request slots."""
++    assert seq_lens.dim() == req_pool_indices.dim() == 1
++    assert seq_lens.shape == req_pool_indices.shape
++    assert seq_lens.stride(0) == 1 and req_pool_indices.stride(0) == 1
++    n = seq_lens.shape[0] * qo_len
++    device = seq_lens.device
++    lens = torch.empty(n, dtype=torch.int32, device=device)
++    pos = torch.empty(n, dtype=torch.int32, device=device)
++    req = torch.empty(n, dtype=req_pool_indices.dtype, device=device)
++    if n:
++        block = min(1024, triton.next_power_of_2(n))
++        _expand_block_rows_kernel[(triton.cdiv(n, block),)](
++            seq_lens, req_pool_indices, lens, pos, req, n,
++            QO=qo_len, BLOCK=block, num_warps=4,
++        )
++    return lens, pos, req
++
++
++@triton.jit
+ def _widen_pair_kernel(a_ptr, b_ptr, oa_ptr, ob_ptr, n, BLOCK: tl.constexpr):
+     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+     mask = i < n
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.so' ../sglang_p11/python/sglang/srt/environ.py ../sglang_p12/python/sglang/srt/environ.py
+--- a/python/sglang/srt/environ.py	2026-12-11 06:22:57.320471600 +0000
++++ b/python/sglang/srt/environ.py	2026-12-11 07:08:04.426437668 +0000
+@@ -2165,6 +2165,9 @@
+     SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(
+         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+     )
++    # Reset padded graph-input tails by copying from pad-valued twins inside the
++    # grouped input copy instead of one fill launch per slot.
++    SGLANG_OPT_CUDA_GRAPH_PAD_RESET_COPY = EnvBool(False)
+     # Reuse wholly-free graph-pool segments for step-local eager allocations.
+     SGLANG_ENABLE_GRAPH_POOL_BORROW = EnvBool(False)
+     # Mint capture's measured footprint as one span so the graph pool is carved
+@@ -2375,6 +2378,9 @@
+     # DSpark draft block on the HIP radix backend: build the attention metadata inside the
+     # draft CUDA graph from the raw inputs instead of eagerly before every replay.
+     SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA = EnvBool(_default_hip)
++    # DSpark draft block metadata on the HIP radix backend: expand the block's rows in one
++    # launch and build only a one-page placeholder page table (the SWA-only draft reads none).
++    SGLANG_HIP_DSPARK_DRAFT_FUSED_META = EnvBool(False)
+     # gfx950 aiter MXFP8 dense route: keep the weight (16, 16)-preshuffled and run aiter's FlyDSL MXFP8
+     # GEMM (needs aiter with ROCm/aiter#5896) instead of the Triton group32 GEMM on the plain weight.
+     SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE = EnvBool(False)
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.so' ../sglang_p11/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py ../sglang_p12/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py
+--- a/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py	2026-12-09 05:12:46.916676698 +0000
++++ b/python/sglang/srt/layers/attention/deepseek_v4_backend_hip_radix.py	2026-12-11 07:07:46.338083277 +0000
+@@ -21,6 +21,7 @@
+ import torch.nn.functional as F
+ 
+ from sglang.kernels.ops.attention.dsv4.attn_glue_hip import (
++    expand_block_rows,
+     expand_index_page_table,
+     low_ratio_compression_metadata,
+     mask_indices_by_length,
+@@ -140,6 +141,7 @@
+ _FUSED_ATTN_WO_A_LOGGED = False
+ 
+ _DSPARK_DRAFT_RAW_METADATA = envs.SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA.get()
++_DSPARK_DRAFT_FUSED_META = envs.SGLANG_HIP_DSPARK_DRAFT_FUSED_META.get()
+ 
+ SWA_WINDOW = 128
+ DEFAULT_INDEX_TOPK = 512
+@@ -1500,25 +1502,36 @@
+         assert out_cache_loc.shape[0] >= num_tokens, (
+             f"{out_cache_loc.shape=} holds fewer than {num_tokens=} block slots"
+         )
+-        seq_lens_casual, req_pool_indices_repeated = (
+-            self.expand_extend_with_same_length(
+-                bs=batch_size,
+-                qo_len=block_size,
+-                seq_lens=seq_lens + block_size,
+-                req_pool_indices=req_pool_indices,
++        positions_casual = None
++        if _DSPARK_DRAFT_FUSED_META:
++            # SWA-only (need_compress=False, no indexer): nothing reads the page
++            # table, so it is the one-page placeholder draft extend builds too.
++            seq_lens_casual, positions_casual, req_pool_indices_repeated = (
++                expand_block_rows(seq_lens, req_pool_indices, block_size)
+             )
+-        )
++            max_seq_len = self.page_size
++        else:
++            seq_lens_casual, req_pool_indices_repeated = (
++                self.expand_extend_with_same_length(
++                    bs=batch_size,
++                    qo_len=block_size,
++                    seq_lens=seq_lens + block_size,
++                    req_pool_indices=req_pool_indices,
++                )
++            )
++            # The block may cross into the next page beyond the prefix.
++            max_seq_len = max_seq_len + block_size
+         core_attn_metadata = self.make_core_attn_metadata(
+             req_to_token=self.req_to_token,
+             req_pool_indices_repeated=req_pool_indices_repeated,
+             seq_lens_casual=seq_lens_casual,
+-            # The block may cross into the next page beyond the prefix.
+-            max_seq_len=max_seq_len + block_size,
++            max_seq_len=max_seq_len,
+             out_loc=out_cache_loc,
+             need_compress=False,
+             is_prefill=True,
+             dspark_block_size=block_size,
+             num_groups=batch_size,
++            positions_casual=positions_casual,
+         )
+         return DSV4Metadata(
+             core_attn_metadata,
+@@ -3672,12 +3685,16 @@
+         swa_replay_start: Optional[torch.Tensor] = None,
+         num_groups: Optional[int] = None,
+         direct_window: bool = False,
++        positions_casual: Optional[torch.Tensor] = None,
+     ) -> DSV4AttnMetadata:
+         """swa_replay_start floors every row's window at that absolute position.
+         direct_window: the rows are each request's newest positions (decode,
+-        target-verify), so a request window addresses its ring in place."""
++        target-verify), so a request window addresses its ring in place.
++        positions_casual: int32 seq_lens_casual - 1, when the caller has it."""
+         seq_lens_casual = seq_lens_casual.to(torch.int32)
+-        raw_positions = seq_lens_casual - 1
++        raw_positions = (
++            seq_lens_casual - 1 if positions_casual is None else positions_casual
++        )
+ 
+         request_layout = None
+         swa_out_cache_loc = None
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.so' ../sglang_p11/python/sglang/srt/model_executor/cuda_graph_buffer_registry.py ../sglang_p12/python/sglang/srt/model_executor/cuda_graph_buffer_registry.py
+--- a/python/sglang/srt/model_executor/cuda_graph_buffer_registry.py	2026-12-08 03:10:50.297410522 +0000
++++ b/python/sglang/srt/model_executor/cuda_graph_buffer_registry.py	2026-12-11 07:03:40.544049561 +0000
+@@ -44,6 +44,8 @@
+ 
+ 
+ _has_foreach_copy = hasattr(torch, "_foreach_copy_")
++# Largest slot that gets a pad-valued twin for the copy-based padding reset.
++_PAD_SOURCE_MAX_NUMEL = 1 << 20
+ 
+ 
+ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> None:
+@@ -230,6 +232,11 @@
+     _last_head: Optional[Tuple[torch.Tensor, int, torch.Tensor]] = field(
+         default=None, init=False, repr=False, compare=False
+     )
++    # (buffer, its pad-valued twin): the source of the padded tail when the reset
++    # joins fill_from's grouped copy instead of a fill launch of its own.
++    _pad_source: Optional[Tuple[torch.Tensor, torch.Tensor]] = field(
++        default=None, init=False, repr=False, compare=False
++    )
+ 
+     def __post_init__(self) -> None:
+         if self.axis not in ("bs", "tokens", "none"):
+@@ -318,6 +325,37 @@
+         elif self.padding_policy == PaddingPolicy.ZERO:
+             tail.zero_()
+ 
++    def padding_copy(
++        self, raw_n: int, padded_n: int
++    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
++        """``reset_padding`` as a (tail, source) copy pair, or None where this slot
++        resets its tail itself (no pad source made at registration)."""
++        pad = self._pad_source
++        if pad is None or pad[0] is not self.buffer:
++            return None
++        return self.buffer[raw_n:padded_n], pad[1][raw_n:padded_n]
++
++    def make_pad_source(self) -> None:
++        """Allocate the pad-valued twin ``padding_copy`` reads. Called at
++        registration, outside any graph capture, for small device buffers of a
++        plain layout."""
++        if not (
++            self.padding_policy in (PaddingPolicy.FILL_SENTINEL, PaddingPolicy.ZERO)
++            and self.slice_fn is None
++            and self.source_fn is None
++            and self.axis != "none"
++            and self.buffer is not None
++            and self.buffer.is_cuda
++            and self.buffer.numel() <= _PAD_SOURCE_MAX_NUMEL
++            and (self.padding_policy == PaddingPolicy.ZERO or self.pad_value is not None)
++        ):
++            return
++        if self.padding_policy == PaddingPolicy.FILL_SENTINEL:
++            source = torch.full_like(self.buffer, self.pad_value)
++        else:
++            source = torch.zeros_like(self.buffer)
++        self._pad_source = (self.buffer, source)
++
+ 
+ class CudaGraphBufferRegistry:
+     """FB → graph-resident buffer mirror, shared across eager / capture / replay.
+@@ -407,6 +445,8 @@
+                     f"expected {slot.dtype}."
+                 )
+             slot.buffer = bind
++            if envs.SGLANG_OPT_CUDA_GRAPH_PAD_RESET_COPY.get():
++                slot.make_pad_source()
+             self._slots[slot.name] = slot
+             return slot
+         buffer = torch.zeros(shape, dtype=slot.dtype, device=device)
+@@ -422,6 +462,8 @@
+         ):
+             buffer.fill_(slot.pad_value)
+         slot.buffer = buffer
++        if envs.SGLANG_OPT_CUDA_GRAPH_PAD_RESET_COPY.get():
++            slot.make_pad_source()
+         self._slots[slot.name] = slot
+         return slot
+ 
+@@ -472,8 +514,12 @@
+             pp_proxy_tensors=pp_proxy_tensors,
+         )
+ 
++        gpu_dsts: List[torch.Tensor] = []
++        gpu_srcs: List[torch.Tensor] = []
+         # Phase 1: reset padded regions where it matters (none when neither
+-        # axis is padded: reset_padding is then a no-op for every slot).
++        # axis is padded: reset_padding is then a no-op for every slot). Slots
++        # with a pad source copy their tail in phase 2's grouped launch; the
++        # tail and the copied head never overlap.
+         if (
+             not envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH.get()
+             or raw_bs < padded_bs
+@@ -484,11 +530,16 @@
+                     continue
+                 raw_n = slot._raw_n(raw_bs, raw_num_tokens)
+                 padded_n = slot._padded_n(padded_bs, padded_num_tokens)
+-                slot.reset_padding(raw_n, padded_n)
++                if raw_n >= padded_n:
++                    continue
++                pair = slot.padding_copy(raw_n, padded_n)
++                if pair is None:
++                    slot.reset_padding(raw_n, padded_n)
++                else:
++                    gpu_dsts.append(pair[0])
++                    gpu_srcs.append(pair[1])
+ 
+         # Phase 2: collect (dst, src) pairs and dispatch a grouped copy.
+-        gpu_dsts: List[torch.Tensor] = []
+-        gpu_srcs: List[torch.Tensor] = []
+         cpu_dsts: List[torch.Tensor] = []
+         cpu_srcs: List[torch.Tensor] = []
+         for slot in self._slots.values():

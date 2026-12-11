@@ -17,7 +17,9 @@
 #   ./ix_agentx_dsv41flash.sh --framework atom --conc 512        # ATOM c512 (Mooncake Store 2 x 256 GiB)
 #   ./ix_agentx_dsv41flash.sh --framework vllm --conc 1024       # vLLM c1024
 #   ./ix_agentx_dsv41flash.sh --gate gsm8k                       # SGLang GSM8K 1319 questions, real verification
-#   ./ix_agentx_dsv41flash.sh --conc 512 --no-eplb               # static EPLB off (default: on at c512 only, see recipe)
+#   ./ix_agentx_dsv41flash.sh --conc 512 --no-eplb               # static EPLB off (default: on at c256-c512, see recipe)
+#   ./ix_agentx_dsv41flash.sh --conc 384 --no-hicache            # HiCache off (default: off at c512 only)
+#   ./ix_agentx_dsv41flash.sh --conc 512 --env QNORM_KSTORE=1     # q norm + K store fused (patches/0005, off by default)
 #   ./ix_agentx_dsv41flash.sh --conc 512 --pdi 56                # override the per-conc prefill-decode interval
 #   ./ix_agentx_dsv41flash.sh --conc 512 --no-k12                # K1 + K2 kernels off (A/B)
 #   ./ix_agentx_dsv41flash.sh --conc 512 --env SGLANG_HIP_DSV41_MEGA_MHC=0 --server-arg "--foo 1" --tag my_ab
@@ -33,7 +35,7 @@
 # at bee3405ca (default ~/InferenceX).
 set -uo pipefail
 
-usage() { sed -n '2,36p' "$0"; exit 1; }
+usage() { sed -n '2,38p' "$0"; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 BENCH_HOME=${BENCH_HOME:-$(dirname "$(dirname "$HERE")")}
 MODEL_PATH=${MODEL_PATH:-/shared_nfs/models/deepseek-ai/DeepSeek-V4.1-Flash}
@@ -53,7 +55,8 @@ DURATION=3600
 TAG=""
 QUICK=0; SMOKE=0; DRY_RUN=0; NO_BENCH=0; STOP=0
 GATE=""
-EPLB=""  # empty: the recipe decides per conc (on at c512)
+EPLB=""  # empty: the recipe decides per conc (on at c256-c512)
+HICACHE=""  # empty: the recipe decides per conc (off at c512)
 EPLB_MAP=${EPLB_MAP:-$HERE/eplb/c512_map_all.pt}
 PDI=""
 K12=1
@@ -73,6 +76,8 @@ while [ $# -gt 0 ]; do
     --gate)       GATE="$2"; shift 2 ;;
     --eplb)       EPLB=1; shift ;;
     --no-eplb)    EPLB=0; shift ;;
+    --hicache)    HICACHE=1; shift ;;
+    --no-hicache) HICACHE=0; shift ;;
     --eplb-map)   EPLB=1; EPLB_MAP="$2"; shift 2 ;;
     --pdi)        PDI="$2"; shift 2 ;;
     --no-k12)     K12=0; shift ;;
@@ -216,6 +221,7 @@ recipe_env() {  # conc result_dir
            -e GOLDEN_AL="$GOLDEN_AL" -e EXTRA_SERVER_ARGS="$EXTRA_SERVER_ARGS")
   case "$FRAMEWORK" in
     sglang) e+=(-e K12="$K12" -e EPLB="$EPLB" -e EPLB_MAP="$EPLB_MAP" -e GATE="$GATE")
+            [ -n "$HICACHE" ] && e+=(-e HICACHE="$HICACHE")
             [ -n "$PDI" ] && e+=(-e PDI="$PDI") ;;
     atom)   e+=(-e OFFLOAD="$OFFLOAD") ;;
   esac

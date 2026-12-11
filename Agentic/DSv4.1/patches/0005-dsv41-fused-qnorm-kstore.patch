@@ -1,0 +1,453 @@
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.so' ../sglang_p8/python/sglang/kernels/jit/csrc/deepseek_v4/main_norm_rope.cuh ../sglang_p9/python/sglang/kernels/jit/csrc/deepseek_v4/main_norm_rope.cuh
+--- a/python/sglang/kernels/jit/csrc/deepseek_v4/main_norm_rope.cuh	2026-12-08 03:10:49.996416630 +0000
++++ b/python/sglang/kernels/jit/csrc/deepseek_v4/main_norm_rope.cuh	2026-12-11 04:59:22.123630257 +0000
+@@ -285,8 +285,93 @@
+   int64_t q_stride_batch = 0;
+   int64_t q_stride_head = 0;
+   uint32_t num_q_heads = 0;
++  // kQNorm (ROCm): blocks [batch_size, 2 * batch_size) RMSNorm the q_lora rows (B, kQLoraRank) DType
++  // and quantize them per 32 to fp8 e4m3 with a ue8m0 scale, the operand wq_b consumes.
++  const void* __restrict__ q_lora = nullptr;
++  const void* __restrict__ q_weight = nullptr;
++  void* __restrict__ q_norm_out = nullptr;      // (B, kQLoraRank) DType
++  uint8_t* __restrict__ q_fp8_out = nullptr;    // (B, kQLoraRank) fp8 e4m3
++  uint8_t* __restrict__ q_scale_out = nullptr;  // (B, kQLoraRank / 32) ue8m0
++  int64_t q_lora_stride_batch = 0;
++  float q_eps = 0.0f;
+ };
+ 
++// q_lora rows of the kQNorm blocks: 8 elements a thread, so a 32-element quant group is 4 lanes.
++constexpr uint32_t kQLoraRank = 1280;
++constexpr uint32_t kQNormVec = 8;
++constexpr uint32_t kQNormThreads = kQLoraRank / kQNormVec;
++
++SGL_DEVICE float q_norm_shfl_xor(float value, uint32_t lane_mask) {
++#ifndef USE_ROCM
++  return __shfl_xor_sync(0xffffffffu, value, lane_mask);
++#else
++  return __shfl_xor(value, lane_mask);
++#endif
++}
++
++// rmsnorm_fake_quant_row with EMIT_FP8 and WRITE_NORM: fp32 sum of squares, rstd = 1 / sqrt_rn(mean + eps),
++// bf16 y = x * rstd * w, then per 32 the e4m3 codes of y / 2^e with 2^e the smallest power of two
++// >= amax / 448. Only the order of the sum of squares differs from the Triton kernel.
++template <typename DType>
++SGL_DEVICE void q_lora_norm_quant_row(const FusedKNormRopeFlashMLAParams& params, uint32_t row) {
++  using namespace device;
++  static_assert(kQNormThreads % kWarpThreads == 0 && kQNormThreads <= kFusedKBlockSize);
++  using Vec = AlignedVector<DType, kQNormVec>;
++  __shared__ float partial_sums[kFusedKNumWarps];
++
++  const auto tx = threadIdx.x;
++  const auto warp_id = tx / kWarpThreads;
++  const auto lane_id = tx % kWarpThreads;
++  const bool active = tx < kQNormThreads;
++
++  float x[kQNormVec], w[kQNormVec];
++  float sum_of_squares = 0.0f;
++  if (active) {
++    Vec x_vec, w_vec;
++    x_vec.load(static_cast<const DType*>(params.q_lora) + row * params.q_lora_stride_batch, tx);
++    w_vec.load(params.q_weight, tx);
++#pragma unroll
++    for (uint32_t i = 0; i < kQNormVec; ++i) {
++      x[i] = cast<float>(x_vec[i]);
++      w[i] = cast<float>(w_vec[i]);
++      sum_of_squares = fmaf(x[i], x[i], sum_of_squares);
++    }
++  }
++  const auto warp_sum = warp::reduce_sum(sum_of_squares);
++  if (lane_id == 0) partial_sums[warp_id] = warp_sum;
++  __syncthreads();
++  sum_of_squares = warp::reduce_sum<kFusedKNumWarps>(partial_sums[lane_id % kFusedKNumWarps]);
++  // whole warps are inactive (kQNormThreads is a warp multiple), so the group shuffles below see full warps
++  if (!active) return;
++  const float rstd = __fdiv_rn(1.0f, __fsqrt_rn(__fdiv_rn(sum_of_squares, float(kQLoraRank)) + params.q_eps));
++
++  Vec y_vec;
++  float y[kQNormVec];
++  float amax = 0.0f;
++#pragma unroll
++  for (uint32_t i = 0; i < kQNormVec; ++i) {
++    y_vec[i] = cast<DType>(__fmul_rn(__fmul_rn(x[i], rstd), w[i]));
++    y[i] = cast<float>(y_vec[i]);
++    amax = fmaxf(amax, fabsf(y[i]));
++  }
++  y_vec.store(static_cast<DType*>(params.q_norm_out) + row * kQLoraRank, tx);
++
++  amax = fmaxf(amax, q_norm_shfl_xor(amax, 1));
++  amax = fmaxf(amax, q_norm_shfl_xor(amax, 2));
++  amax = fmaxf(amax, 1e-10f);
++  const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
++  int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0);
++  exp = min(max(exp, 1), 254);
++  const float inv_scale = inv_scale_ue8m0(exp);  // exact: the scale is a power of two
++
++  AlignedVector<fp8x2_e4m3_t, kQNormVec / 2> codes;
++#pragma unroll
++  for (uint32_t p = 0; p < kQNormVec / 2; ++p)
++    codes[p] = pack_fp8(y[2 * p] * inv_scale, y[2 * p + 1] * inv_scale);
++  codes.store(params.q_fp8_out + row * kQLoraRank, tx);
++  if (tx % 4 == 0) params.q_scale_out[row * (kQLoraRank / 32) + tx / 4] = static_cast<uint8_t>(exp);
++}
++
+ // The V4.1 K RoPE with its fma pinned, so the two K kernels below round it the same way.
+ SGL_DEVICE fp32x2_t v41_rope_pair(float x_real, float x_imag, float freq_real, float freq_imag) {
+   return {fmaf(x_real, freq_real, -(x_imag * freq_imag)), fmaf(x_real, freq_imag, x_imag * freq_real)};
+@@ -300,9 +385,17 @@
+     int32_t kPageBits,
+     deepseek_v4::KVLayout kLayout,
+     bool kUsePDL,
+-    bool kRopeQ = false>
++    bool kRopeQ = false,
++    bool kQNorm = false>
+ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeFlashMLAParams params) {
+   using namespace device;
++  static_assert(!(kRopeQ && kQNorm), "with kQNorm the attention ropes q");
++  if constexpr (kQNorm) {
++    if (blockIdx.x >= params.batch_size) {
++      PDLWaitPrimary<kUsePDL>();
++      return q_lora_norm_quant_row<DType>(params, blockIdx.x - params.batch_size);
++    }
++  }
+ 
+   constexpr int64_t kVecSize = 2;
+   constexpr uint32_t kRopeWarp = kFusedKNumWarps - 1;
+@@ -578,9 +671,9 @@
+   static_assert(1 << kLogPageSize == kPageSize);
+   static_assert(kHeadDim == 512 && kRopeDim == 64, "FlashMLA layout requires (512, 64)");
+ 
+-  template <typename PosT, bool kRopeQ>
++  template <typename PosT, bool kRopeQ, bool kQNorm = false>
+   static constexpr auto kernel =
+-      fused_k_norm_rope_flashmla<DType, kHeadDim, kRopeDim, PosT, kLogPageSize, kLayout, kUsePDL, kRopeQ>;
++      fused_k_norm_rope_flashmla<DType, kHeadDim, kRopeDim, PosT, kLogPageSize, kLayout, kUsePDL, kRopeQ, kQNorm>;
+   template <typename PosT>
+   static constexpr auto kernel_v41 =
+       fused_k_norm_rope_flashmla_v41<DType, kHeadDim, kRopeDim, PosT, kLogPageSize, kLayout, kUsePDL>;
+@@ -609,8 +702,28 @@
+     forward_impl<true>(kv, kv_weight, freqs_cis, positions, out_loc, kvcache, eps, &q);
+   }
+ 
++  /// `forward` plus the same tokens' q_lora RMSNorm (q_norm_out, bf16) and its per-32 fp8 e4m3 /
++  /// ue8m0 quantization (q_fp8_out, q_scale_out, both uint8) in extra blocks of the launch (ROCm).
++  static void forward_with_q_norm(
++      const tvm::ffi::TensorView kv,
++      const tvm::ffi::TensorView kv_weight,
++      const tvm::ffi::TensorView freqs_cis,
++      const tvm::ffi::TensorView positions,
++      const tvm::ffi::TensorView out_loc,
++      const tvm::ffi::TensorView kvcache,
++      float eps,
++      const tvm::ffi::TensorView q_lora,
++      const tvm::ffi::TensorView q_weight,
++      const tvm::ffi::TensorView q_norm_out,
++      const tvm::ffi::TensorView q_fp8_out,
++      const tvm::ffi::TensorView q_scale_out,
++      float q_eps) {
++    const tvm::ffi::TensorView qn[5] = {q_lora, q_weight, q_norm_out, q_fp8_out, q_scale_out};
++    forward_impl<false, true>(kv, kv_weight, freqs_cis, positions, out_loc, kvcache, eps, nullptr, qn, q_eps);
++  }
++
+  private:
+-  template <bool kRopeQ>
++  template <bool kRopeQ, bool kQNorm = false>
+   static void forward_impl(
+       const tvm::ffi::TensorView kv,
+       const tvm::ffi::TensorView kv_weight,
+@@ -619,7 +732,9 @@
+       const tvm::ffi::TensorView out_loc,
+       const tvm::ffi::TensorView kvcache,
+       float eps,
+-      const tvm::ffi::TensorView* q) {
++      const tvm::ffi::TensorView* q,
++      const tvm::ffi::TensorView* qn = nullptr,
++      float q_eps = 0.0f) {
+     using namespace host;
+ 
+     auto B = SymbolicSize{"batch_size"};
+@@ -682,6 +797,47 @@
+       params.q_stride_head = q->stride(1);
+       params.num_q_heads = static_cast<uint32_t>(H.unwrap());
+     }
++    if constexpr (kQNorm) {
++      TensorMatcher({B, kQLoraRank})  //
++          .with_strides({-1, 1})
++          .with_dtype<DType>()
++          .with_device(device_)
++          .verify(qn[0]);
++      TensorMatcher({kQLoraRank})  //
++          .with_dtype<DType>()
++          .with_device(device_)
++          .verify(qn[1]);
++      TensorMatcher({B, kQLoraRank})  //
++          .with_strides({kQLoraRank, 1})
++          .with_dtype<DType>()
++          .with_device(device_)
++          .verify(qn[2]);
++      TensorMatcher({B, kQLoraRank})  //
++          .with_strides({kQLoraRank, 1})
++          .with_dtype<uint8_t>()
++          .with_device(device_)
++          .verify(qn[3]);
++      TensorMatcher({B, kQLoraRank / 32})  //
++          .with_strides({kQLoraRank / 32, 1})
++          .with_dtype<uint8_t>()
++          .with_device(device_)
++          .verify(qn[4]);
++      // the q_lora rows are read as 16-byte packs
++      RuntimeCheck(
++          qn[0].stride(0) % kQNormVec == 0 && reinterpret_cast<uintptr_t>(qn[0].data_ptr()) % 16 == 0,
++          "q_lora rows must be 16-byte aligned");
++      params.q_lora = qn[0].data_ptr();
++      params.q_weight = qn[1].data_ptr();
++      params.q_norm_out = qn[2].data_ptr();
++      params.q_fp8_out = static_cast<uint8_t*>(qn[3].data_ptr());
++      params.q_scale_out = static_cast<uint8_t*>(qn[4].data_ptr());
++      params.q_lora_stride_batch = qn[0].stride(0);
++      params.q_eps = q_eps;
++      const auto k = pos_dtype.is_type<int32_t>() ? kernel<int32_t, false, true> : kernel<int64_t, false, true>;
++      LaunchKernel(2 * batch_size, kFusedKBlockSize, device_.unwrap())  //
++          .enable_pdl(kUsePDL)(k, params);
++      return;
++    }
+     if constexpr (kLayout != deepseek_v4::KVLayout::V4 && !kRopeQ) {
+       if (batch_size >= kFusedKV41MinTokens) {
+         const auto k = pos_dtype.is_type<int32_t>() ? kernel_v41<int32_t> : kernel_v41<int64_t>;
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.so' ../sglang_p8/python/sglang/kernels/ops/attention/dsv4/norm_rope.py ../sglang_p9/python/sglang/kernels/ops/attention/dsv4/norm_rope.py
+--- a/python/sglang/kernels/ops/attention/dsv4/norm_rope.py	2026-12-08 03:10:50.025416041 +0000
++++ b/python/sglang/kernels/ops/attention/dsv4/norm_rope.py	2026-12-11 04:59:39.663453141 +0000
+@@ -113,6 +113,31 @@
+ 
+ 
+ @cache_once
++def _jit_main_k_norm_rope_qnorm_flashmla_module(
++    dtype: torch.dtype,
++    head_dim: int,
++    rope_dim: int,
++    page_size: int,
++    layout: KVLayout,
++):
++    """ROCm only: the K kernel with the q_lora RMSNorm + fp8 quantization in extra blocks."""
++    args = make_cpp_args(
++        dtype, head_dim, rope_dim, page_size, layout.cpp_name, is_arch_support_pdl()
++    )
++    return load_jit(
++        make_name("main_k_norm_rope_qnorm_flashmla"),
++        *args,
++        cuda_files=["deepseek_v4/main_norm_rope.cuh"],
++        cuda_wrappers=[
++            (
++                "forward_with_q_norm",
++                f"FusedKNormRopeFlashMLAKernel<{args}>::forward_with_q_norm",
++            )
++        ],
++    )
++
++
++@cache_once
+ def _jit_main_q_indexer_rope_hadamard_quant_module(dtype: torch.dtype):
+     """C4 indexer Q kernel: RoPE + 128-pt Hadamard + fp8 act-quant"""
+     args = make_cpp_args(dtype, is_arch_support_pdl())
+@@ -330,3 +355,50 @@
+             kv.dtype, head_dim, rope_dim, page_size, layout
+         )
+         module.forward(kv, kv_weight, freqs_real, positions, out_loc, kvcache, eps)
++
++
++def fused_k_norm_rope_flashmla_q_norm(
++    kv: torch.Tensor,
++    kv_weight: torch.Tensor,
++    eps: float,
++    freqs_cis: torch.Tensor,
++    positions: torch.Tensor,
++    out_loc: torch.Tensor,
++    kvcache: torch.Tensor,
++    page_size: int,
++    layout: Union[KVLayout, str],
++    q_lora: torch.Tensor,
++    q_weight: torch.Tensor,
++    q_eps: float,
++) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """fused_k_norm_rope_flashmla plus, in the same launch (ROCm), q_lora's RMSNorm as
++    (bf16 norm, fp8 e4m3 codes, ue8m0 exponents per 32): rmsnorm_fake_quant_fp8 with
++    emit_fp8 up to the order of the sum of squares."""
++    assert _is_hip, "only the ROCm K launch normalizes q_lora"
++    layout = KVLayout.parse(layout)
++    freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
++    m, k = q_lora.shape
++    q_norm = torch.empty((m, k), dtype=q_lora.dtype, device=q_lora.device)
++    q_fp8 = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=q_lora.device)
++    q_scale = torch.empty((m, k // 32), dtype=torch.uint8, device=q_lora.device)
++    if m == 0:
++        return q_norm, q_fp8, q_scale
++    module = _jit_main_k_norm_rope_qnorm_flashmla_module(
++        kv.dtype, kv.shape[-1], freqs_real.shape[-1], page_size, layout
++    )
++    module.forward_with_q_norm(
++        kv,
++        kv_weight,
++        freqs_real,
++        positions,
++        out_loc,
++        kvcache,
++        eps,
++        q_lora,
++        q_weight,
++        q_norm,
++        q_fp8.view(torch.uint8),
++        q_scale,
++        q_eps,
++    )
++    return q_norm, q_fp8, q_scale
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.so' ../sglang_p8/python/sglang/srt/environ.py ../sglang_p9/python/sglang/srt/environ.py
+--- a/python/sglang/srt/environ.py	2026-12-10 01:52:46.114243907 +0000
++++ b/python/sglang/srt/environ.py	2026-12-11 04:56:48.167160702 +0000
+@@ -2390,6 +2390,9 @@
+     # the K store launch into the attention's q MXFP8 quant (q read once); bit-equal.
+     SGLANG_HIP_DSV41_Q_ROPE_QUANT = EnvBool(False)
+     SGLANG_HIP_DSV41_Q_ROPE_QUANT_MIN_TOKENS = EnvInt(4096)
++    # V4.1 gfx950 store path: the q_lora RMSNorm + per-32 fp8 quantization runs in the K norm-rope-store
++    # launch (extra blocks) and the query RoPE moves into the attention, one launch instead of two.
++    SGLANG_HIP_DSV41_FUSED_QNORM_KSTORE = EnvBool(False)
+     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
+     # 64-slot page), so a candidate consumer layer scores only its published blocks.
+     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.so' ../sglang_p8/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py ../sglang_p9/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py
+--- a/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py	2026-12-08 03:10:50.306410340 +0000
++++ b/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_hip.py	2026-12-11 05:03:10.856876522 +0000
+@@ -134,6 +134,73 @@
+     )
+ 
+ 
++def fuses_q_norm_into_k_store(
++    attn, q_lora, qkv_a, q_out, unified: bool, use_cp: bool, forward_batch
++) -> bool:
++    """Whether the K norm-rope-store launch also makes q_norm's two outputs
++    (SGLANG_HIP_DSV41_FUSED_QNORM_KSTORE): the plain store path with the query RoPE in the
++    attention, fp8 + ue8m0 wq_b operand, below the warp-per-token K kernel's token count."""
++    if not (
++        envs.SGLANG_HIP_DSV41_FUSED_QNORM_KSTORE.get()
++        and _is_gfx95_supported
++        and attn.is_dsv41
++        and qkv_a is not None
++        and attn.fused_rmsnorm_fake_quant
++        and q_lora.dim() == 2
++        and q_lora.dtype == attn.q_norm.weight.dtype == torch.bfloat16
++        and q_lora.shape[1] == 1280
++        and 0 < q_lora.shape[0] < 2048
++        and not attn.use_mega_attention
++        and fuses_q_rope_into_k_store(attn, q_out, unified=unified, use_cp=use_cp)
++        and hip_kv_layout_interleaved()
++        and resolve_hip_flashmla_backend() == "aiter_sparse"
++        and (
++            forward_batch.forward_mode.is_decode()
++            or forward_batch.forward_mode.is_target_verify()
++        )
++        and not (
++            forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
++        )
++    ):
++        return False
++    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
++    from sglang.srt.models.deepseek_v4_replay_tail import in_replay_tail_graph
++
++    if in_replay_tail_graph() or getattr(get_token_to_kv_pool(), "uniform_fp8", False):
++        return False
++    if not attn._wq_b_native_consumer_checked:
++        attn._wq_b_native_consumer = gfx95_dense._mxfp8_consumer(attn.wq_b)
++        attn._wq_b_native_consumer_checked = True
++    return attn._wq_b_native_consumer
++
++
++def q_norm_with_k_store(attn, q_lora, qkv_a, positions, forward_batch, attn_backend):
++    """q_norm_fake_quant(attn, q_lora) and attn._compute_kv_to_cache in one launch; the query
++    stays unroped for the attention."""
++    from sglang.kernels.ops.attention.dsv4.norm_rope import (
++        fused_k_norm_rope_flashmla_q_norm,
++    )
++    from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import Mxfp8Activation
++    from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
++
++    pool = get_token_to_kv_pool()
++    q_norm, q_fp8, q_scale = fused_k_norm_rope_flashmla_q_norm(
++        kv=qkv_a[..., attn.q_lora_rank :],
++        kv_weight=attn.kv_norm.weight.data,
++        eps=attn.eps,
++        freqs_cis=attn.freqs_cis,
++        positions=positions,
++        out_loc=attn_backend.get_swa_out_cache_loc(forward_batch),
++        kvcache=pool.get_swa_raw_buffer(attn.layer_id),
++        page_size=pool.swa_page_size,
++        layout=pool.kv_layout,
++        q_lora=q_lora,
++        q_weight=attn.q_norm.weight.data,
++        q_eps=attn.q_norm.variance_epsilon,
++    )
++    return q_norm, Mxfp8Activation(q_fp8, q_scale)
++
++
+ def compute_q_b(
+     attn,
+     q_lora: torch.Tensor,
+@@ -143,6 +210,7 @@
+     unified: bool,
+     use_cp: bool,
+     forward_batch,
++    k_stored: bool = False,
+ ):
+     """attn._compute_q_b(q_for_wqb, positions, q_out) as (q, the q_lora the indexer reads,
+     whether the K norm-rope-store launch ropes q, the (freqs_real, positions) the attention
+@@ -155,7 +223,9 @@
+         return attn._compute_q_b(q_for_wqb, positions, q_out), q_for_wqb, False, None
+     q = wq_b_unroped(attn, q_for_wqb)
+     # the mega attention kernel reads q directly, not through the backend
+-    if not attn.use_mega_attention and rope_q_in_attention(q.shape[0], forward_batch):
++    if k_stored or (
++        not attn.use_mega_attention and rope_q_in_attention(q.shape[0], forward_batch)
++    ):
+         freqs = (torch.view_as_real(attn.freqs_cis).flatten(-2), positions)
+         return q, q_for_wqb, False, freqs
+     return q, q_for_wqb, True, None
+diff -ruN -x __pycache__ -x '*.pyc' -x '*.so' ../sglang_p8/python/sglang/srt/models/deepseek_v4.py ../sglang_p9/python/sglang/srt/models/deepseek_v4.py
+--- a/python/sglang/srt/models/deepseek_v4.py	2026-12-10 01:52:52.380608620 +0000
++++ b/python/sglang/srt/models/deepseek_v4.py	2026-12-11 05:00:58.955133035 +0000
+@@ -2537,7 +2537,15 @@
+             if q_out is not None:
+                 q_out.copy_(q)
+         else:
+-            q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
++            k_stored = _is_hip and _hip.fuses_q_norm_into_k_store(
++                self, q_lora, qkv_a, q_out, unified, use_cp, forward_batch
++            )
++            if k_stored:
++                q_lora, q_for_wqb = _hip.q_norm_with_k_store(
++                    self, q_lora, qkv_a, positions, forward_batch, attn_backend
++                )
++            else:
++                q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+             if _is_hip:
+                 q, q_lora, fuse_q_rope, self._hip_q_rope_freqs = _hip.compute_q_b(
+                     self,
+@@ -2548,6 +2556,7 @@
+                     unified,
+                     use_cp,
+                     forward_batch,
++                    k_stored=k_stored,
+                 )
+             else:
+                 q = self._compute_q_b(q_for_wqb, positions, q_out)
+@@ -2603,9 +2612,11 @@
+                 )
+                 kv = None
+             elif in_replay_tail_graph():
+-                assert not fuse_q_rope
++                assert not fuse_q_rope and not k_stored
+                 bcg_tail_kv_store(self, x_linear, positions, qkv_a)
+                 kv = None
++            elif k_stored:
++                kv = None
+             else:
+                 self._compute_kv_to_cache(
+                     x_linear,
