@@ -1,0 +1,33 @@
+--- /shared_nfs/jacchang/dsv41_1125/cycle_1218/mm_bench/gemm_ring.orig.py	2026-12-18 06:13:34.370485087 +0000
++++ /shared_nfs/jacchang/dsv41_1125/aiter_ktrace/aiter/ops/flydsl/kernels/mega_moe/gemm_ring.py	2026-12-18 06:13:40.864498572 +0000
+@@ -18,7 +18,7 @@
+ """
+ 
+ import flydsl.expr as fx
+-from flydsl.expr import rocdl
++from flydsl.expr import ktrace, rocdl
+ from flydsl.expr.typing import T
+ from flydsl.expr.typing import Vector as Vec
+ 
+@@ -121,6 +121,7 @@
+         thunks and a ``finish`` giving its weights; ``w_ring`` holds the first ``pf``
+         steps' weights, loaded by the caller."""
+         kt, mr, pf, nbuf = self.kt, self.mr, self.pf, self.nbuf
++        ktrace.mark("rg_start")
+         for t in range(nbuf - 1):
+             issue(t)
+         w_ring = list(w_ring)
+@@ -154,10 +155,13 @@
+                     n += 1
+                     acc[mi][c] = mma(k, mi, c, acc[mi][c], w, cur, sa)
+                     rocdl.sched_barrier(0)
++                    if k == 0 and mi == 0 and c == 0:
++                        ktrace.mark("rg_k0")
+             for p in pieces:
+                 p()
+             if finish is not None:
+                 w_ring.append(finish())
++        ktrace.mark("rg_end")
+         return acc
+ 
+ 
