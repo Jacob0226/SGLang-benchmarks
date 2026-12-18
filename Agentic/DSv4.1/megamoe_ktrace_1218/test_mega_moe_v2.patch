@@ -1,0 +1,104 @@
+--- a/op_tests/multigpu_tests/test_mega_moe_v2.py
++++ b/op_tests/multigpu_tests/test_mega_moe_v2.py
+@@ -82,12 +82,42 @@
+ )
+ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_small_m import (
+     _CACHED_W_MIN_ROWS,
+-    _FP8_ROWS_MIN_ROWS,
++    _fp8_rows_min_rows,
+     _HOT_EXPERT_MIN_ROWS,
+ )
+ from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+ from aiter.utility import fp4_utils
+ 
++# MM_KNOBS='{"128": {"fused_stage2": {"early_k": 2}}}': extra EP8 V4.1-Flash small-input knobs merged into
++# mega_moe_config._V41_FLASH_EP8_SMALL_KNOBS (bucket -> group -> field -> value) before any config is built.
++if os.environ.get("MM_KNOBS"):
++    import json
++
++    from aiter.ops.flydsl.kernels.mega_moe import mega_moe_config as _mmc
++
++    for _bucket, _groups in json.loads(os.environ["MM_KNOBS"]).items():
++        _entry = _mmc._V41_FLASH_EP8_SMALL_KNOBS.setdefault(int(_bucket), {})
++        for _group, _fields in _groups.items():
++            _entry[_group] = {**_entry.get(_group, {}), **_fields}
++    _mmc._fused_config.cache_clear()
++
++
++def _mm_ktrace_dump(rank, tag=""):
++    """With MM_KTRACE: this rank's FlyDSL ktrace records so far to $MM_KTRACE<tag>/rank<rank>.json."""
++    if not os.environ.get("MM_KTRACE"):
++        return
++    import json
++
++    from flydsl.expr import ktrace
++    from flydsl.expr.ktrace_common import name_table
++
++    torch.cuda.synchronize()
++    records = ktrace._take_records() or []
++    out = os.environ["MM_KTRACE"] + tag
++    os.makedirs(out, exist_ok=True)
++    with open(f"{out}/rank{rank}.json", "w") as f:
++        json.dump({"names": name_table(), "records": records}, f, default=str)
++
+ # Replica choices whose ret_merge rows regroup differ by rounding only: measured 3.5e-3 - 5.7e-3 relL2.
+ _REPLICA_RTOL = 1e-2
+ 
+@@ -429,7 +459,7 @@
+     return tuple(
+         zip(
+             (rows >= _CACHED_W_MIN_ROWS).tolist(),
+-            (rows >= _FP8_ROWS_MIN_ROWS).tolist(),
++            (rows >= _fp8_rows_min_rows(6)).tolist(),
+             (counts.max(1).values >= _HOT_EXPERT_MIN_ROWS).tolist(),
+         )
+     )
+@@ -1467,7 +1497,7 @@
+         large_m_state_slots=args.large_m_state_slots,
+         small_m_mtprs=tuple(args.small_m_mtprs),
+         routed=True,
+-        **net,
++        **{k: v for k, v in net.items() if k != "logical_experts"},
+     )
+     if moe.small_m_mtpr != max(args.small_m_mtprs):
+         raise AssertionError(
+@@ -2101,6 +2131,14 @@
+             inject_invalid_route=False,
+             force_padding_boundary=False,
+         )
++        if os.environ.get("MM_KTRACE"):
++            from flydsl.expr import ktrace
++
++            torch.cuda.synchronize()
++            try:
++                ktrace._take_records()
++            except RuntimeError:
++                pass
+         fused = _time_replays(
+             lambda x=x, w=w, ids=ids, n=n: moe.forward(
+                 x, w, ids, max_tokens=n, shared_in=shared_in(x)
+@@ -2109,6 +2147,7 @@
+             args.time_trials,
+             device,
+         )
++        _mm_ktrace_dump(rank, f"_sh{n}")
+         dense = _time_replays(
+             lambda x=x, w=w, ids=ids, n=n: moe.forward(x, w, ids, max_tokens=n)
+             # The dense path quantizes x itself, as the fused call's shared_in does.
+@@ -2170,6 +2209,7 @@
+         _routes_above_small_m(ctx, args)
+         _routes_graph(ctx, args)
+     _routes_timing(ctx, args)
++    _mm_ktrace_dump(rank)
+     _barrier()
+     if ctx.failures:
+         raise AssertionError("FAILED: " + ", ".join(ctx.failures))
+@@ -2266,7 +2306,7 @@
+                 # Pin the plan: the staged route unless --expect-large-m.
+                 routed=args.expect_large_m,
+                 small_m_mtprs=(),
+-                **network,
++                **{k: v for k, v in network.items() if k != "logical_experts"},
+             )
+         moe = shared_moe
+         _install_config_policy(moe, config_tokens, args.unify_fields)
