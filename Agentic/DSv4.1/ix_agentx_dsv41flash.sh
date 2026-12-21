@@ -18,7 +18,7 @@
 #   ./ix_agentx_dsv41flash.sh --framework vllm --conc 1024       # vLLM c1024
 #   ./ix_agentx_dsv41flash.sh --gate gsm8k                       # SGLang GSM8K 1319 questions, real verification
 #   ./ix_agentx_dsv41flash.sh --conc 512 --no-eplb               # static EPLB off (default: on at c256-c512, see recipe)
-#   ./ix_agentx_dsv41flash.sh --conc 384 --no-hicache            # HiCache off (default: off at c512 only)
+#   ./ix_agentx_dsv41flash.sh --conc 384 --hicache               # HiCache on (default: off at c256-c512)
 #   ./ix_agentx_dsv41flash.sh --conc 512 --env QNORM_KSTORE=1     # q norm + K store fused (patches/0005, off by default)
 #   ./ix_agentx_dsv41flash.sh --conc 512 --pdi 56                # override the per-conc prefill-decode interval
 #   ./ix_agentx_dsv41flash.sh --conc 512 --no-k12                # K1 + K2 kernels off (A/B)
@@ -58,7 +58,7 @@ TAG=""
 QUICK=0; SMOKE=0; DRY_RUN=0; NO_BENCH=0; STOP=0
 GATE=""
 EPLB=""  # empty: the recipe decides per conc (on at c256-c512)
-HICACHE=""  # empty: the recipe decides per conc (off at c512)
+HICACHE=""  # empty: the recipe decides per conc (off at c256-c512)
 EPLB_MAP=${EPLB_MAP:-$HERE/eplb/c512_map_all.pt}
 PDI=""
 K12=1

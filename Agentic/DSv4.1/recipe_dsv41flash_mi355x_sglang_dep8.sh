@@ -78,14 +78,17 @@ MORI=${MORI:-$W/mori}
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 DEF_EPLB=0
-DEF_HICACHE=1
+# HiCache is off up to c512: the 1 h working set (~48M tokens a rank at c512, less below) fits the 84.5M-token
+# device pool, so the host tier gets almost no hits (0.0001 at c512) and only adds write_back copies before prefill.
+# 1 h off vs on: c384 297,244 / 208.1 vs 295,600 / 203.7; c512 374,619 / 162.4 vs 375,212 / 157.3.
+# 20 min c256: 186,251 / 232.7 vs 185,543 / 231.9. Off still hangs (platform hang), so this is not a hang fix.
+DEF_HICACHE=0
 case "$CONC" in
   256) DEF_PDI=96; DEF_EPLB=1 ;;
   384) DEF_PDI=80; DEF_EPLB=1 ;;
-  # c512's 1 h working set (~48M tokens a rank) fits the 84.5M-token device pool; HiCache only adds write_back
-  # waits before prefill (374,619 / 162.4 off vs 367,400 / 153.1 on). c256 / c384 were not measured with it off.
-  512) DEF_PDI=48; DEF_EPLB=1; DEF_HICACHE=0 ;;
-  1024) DEF_PDI=8 ;;
+  512) DEF_PDI=48; DEF_EPLB=1 ;;
+  # c1024 was never measured with HiCache off.
+  1024) DEF_PDI=8; DEF_HICACHE=1 ;;
   *) DEF_PDI=48; echo "CONC $CONC has no measured PDI; using 48" ;;
 esac
 PDI=${PDI:-$DEF_PDI}
@@ -137,7 +140,7 @@ export SGLANG_HIP_DSV41_INDEX_K_PAGE8=1 SGLANG_OPT_HIP_FLYDSL_MXFP8=1
 # K1 + K2 (patches/0001): c512 PDI48 357,725 / 142.2 vs 353,917 / 139.9 without, GSM8K 0.901.
 export SGLANG_HIP_DSV41_MEGA_MHC_HIP=${K12:-1} SGLANG_HIP_DSV41_FUSED_ATTN_WO_A=${K12:-1}
 # K3 (patches/0002) is off: no gain (20 min 318,817 vs 317,590) and its only c512 run hung after 23 min.
-export SGLANG_HIP_DSV41_TOPK_CSR_CACHE=0
+export SGLANG_HIP_DSV41_TOPK_CSR_CACHE=${TOPK_CSR_CACHE:-0}
 # patches/0004 (12-10). wo_a GEMM writes MXFP8 directly; prefill uses the fused attention kernel like decode
 # (prefill pass 277.6 ms vs ATOM 277.4 with the clang 22 .so); DSpark draft: fp8 wo_a, greedy draft, markov fold
 # (no measurable gain, kept since not worse). 1 h c512 with all of them 369,762 / 153.0 vs 368,966 / 151.4.
