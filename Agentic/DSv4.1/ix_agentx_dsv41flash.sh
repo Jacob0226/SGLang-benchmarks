@@ -31,7 +31,8 @@
 # A 1 h point takes ~1 h 45 min (load + warmup + window). Detach it from the login shell, e.g.
 #   setsid nohup ./ix_agentx_dsv41flash.sh --conc 512 > ~/dsv41_c512.log 2>&1 &
 # Containers: SGLANG_CONTAINER (${USER}_dsv41_1203), ATOM_CONTAINER (${USER}_atom_1208), VLLM_CONTAINER
-# (${USER}_vllm_1204); images override with SGLANG_IMAGE / ATOM_IMAGE / VLLM_IMAGE. IX is an InferenceX checkout
+# (${USER}_vllm_1204); images override with SGLANG_IMAGE / ATOM_IMAGE / VLLM_IMAGE. SGLANG_RECIPE picks another SGLang
+# recipe; SGLANG_NO_STACK=1 runs the image as is (no setup_sglang_stack.sh). IX is an InferenceX checkout
 # at bee3405ca (default ~/InferenceX).
 set -uo pipefail
 
@@ -99,7 +100,7 @@ die() { log "$*"; exit 1; }
 
 case "$FRAMEWORK" in
   sglang)
-    IMAGE=$SGLANG_IMAGE; CONTAINER=$SGLANG_CONTAINER; RECIPE=recipe_dsv41flash_mi355x_sglang_dep8.sh
+    IMAGE=$SGLANG_IMAGE; CONTAINER=$SGLANG_CONTAINER; RECIPE=${SGLANG_RECIPE:-recipe_dsv41flash_mi355x_sglang_dep8.sh}
     PORT=6767; METRICS_URL=http://localhost:6768/metrics; METRIC_PREFIX=sglang:; PORTS="6767|6768|16767"
     LAYOUT=tp8-ep8-dpa; DEF_CONC="256 384 512 1024"; KV_OFFLOADING=none ;;
   atom)
@@ -169,7 +170,9 @@ ensure_container() {  # name image [extra docker run args]
 ensure_containers() {
   # The client always runs in the SGLang container.
   ensure_container "$SGLANG_CONTAINER" "$SGLANG_IMAGE" --shm-size=64g
-  if [ "$FRAMEWORK" = sglang ]; then
+  if [ "$FRAMEWORK" = sglang ] && [ "${SGLANG_NO_STACK:-0}" = 1 ]; then
+    :
+  elif [ "$FRAMEWORK" = sglang ]; then
     docker exec ${STACK_TAR:+-e STACK_TAR="$STACK_TAR"} "$SGLANG_CONTAINER" bash "$HERE/setup_sglang_stack.sh" || die "setup_sglang_stack.sh failed"
   elif [ "$FRAMEWORK" = atom ]; then
     # The image's ionic verbs provider does not speak the host driver's ABI; mount the host's, as ATOM's
@@ -199,7 +202,7 @@ fi
 # ---- result layout (GLM5.3-Flash/ix_agentx_glm53flash.sh's convention) -------------------------------------------
 MODEL_NAME="$(basename "$(dirname "$MODEL_PATH")")_$(basename "$MODEL_PATH")"
 DOCKER_FILENAME="$(echo "$IMAGE" | sed 's/\//_/g; s/:/-/g')"
-[ "$FRAMEWORK" = sglang ] && DOCKER_FILENAME="${DOCKER_FILENAME}_dsv41stack"
+[ "$FRAMEWORK" = sglang ] && [ "${SGLANG_NO_STACK:-0}" != 1 ] && DOCKER_FILENAME="${DOCKER_FILENAME}_dsv41stack"
 if [ -z "$TAG" ]; then
   TAG="DEP8-${FRAMEWORK}-dspark5"
   [ "$ACC_MODE" = golden ] && TAG="$TAG-golden$GOLDEN_AL"
