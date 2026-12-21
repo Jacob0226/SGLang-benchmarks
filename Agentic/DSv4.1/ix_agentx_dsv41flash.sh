@@ -120,7 +120,7 @@ fi
 [ -z "$GATE" ] || [ "$GATE" = gsm8k ] || die "--gate supports gsm8k"
 [ -n "$GATE" ] && ACC_MODE=real
 CONC_LIST=${CONC_LIST:-$DEF_CONC}
-[ -n "$GATE" ] && CONC_LIST=${CONC_LIST%% *}
+[ -n "$GATE" ] && read -r CONC_LIST _ <<< "$CONC_LIST"
 
 gpus_busy() { rocm-smi --showmemuse 2>/dev/null | grep "VRAM%" | awk '{print $NF}' | grep -qv '^0$'; }
 container_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }

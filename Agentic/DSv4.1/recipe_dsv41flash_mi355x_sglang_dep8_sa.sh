@@ -40,7 +40,7 @@ export SGLANG_USE_AITER=1 SGLANG_USE_ROCM700A=0 TRITON_HIP_USE_ASYNC_COPY=0 ROCM
 export SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL=true SGLANG_OPT_HIP_FLYDSL_MXFP8=1 SGLANG_HIP_FP4_INDEXER_ROWGROUP=1
 export TORCH_BLAS_PREFER_HIPBLASLT=1 HSA_NO_SCRATCH_RECLAIM=0 GPU_MAX_HW_QUEUES=2
 # The harness's golden acceptance (srt_slurm synthetic_acceptance); accuracy runs (GATE=gsm8k) verify for real.
-if [ "${ACC_MODE:-golden}" = golden ] && [ -z "${GATE:-}" ]; then
+if [ "${GATE_GOLDEN:-0}" = 1 ] || { [ "${ACC_MODE:-golden}" = golden ] && [ -z "${GATE:-}" ]; }; then
   export SGLANG_SIMULATE_ACC_LEN=${GOLDEN_AL:-3.51} SGLANG_SIMULATE_ACC_METHOD=match-expected
   export SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token
 fi
@@ -64,6 +64,8 @@ if [ "$MOE_A2A" = megamoe ]; then
 fi
 export SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE=1 SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS=1
 export SGLANG_OPT_DSV41_DSPARK_MID_FOLD=1 SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH=1 SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED=1
+# Bisecting a start-up hang: UNSET_ENVS drops envs set above, DROP_ARGS drops server flags (no value) below.
+for _v in ${UNSET_ENVS:-}; do unset "$_v"; done
 
 # ---- server: base args of agentic.yaml, then the DEP8 override ---------------------------------------------------
 # The base's enforce-shared-experts-fusion is left out: the DEP8 shared expert runs per rank (SHARED_EXPERT_TP1).
@@ -82,6 +84,9 @@ SERVER_CMD=(
   --swa-prefix-tails 6144 --max-running-requests "$CONC" --cuda-graph-max-bs-decode 128
   --schedule-policy shortest-prefill-first
 )
+for _a in ${DROP_ARGS:-}; do
+  _kept=(); for _x in "${SERVER_CMD[@]}"; do [ "$_x" = "$_a" ] || _kept+=("$_x"); done; SERVER_CMD=("${_kept[@]}")
+done
 [ -n "${ADMIN_KEY:-}" ] && SERVER_CMD+=(--admin-api-key "$ADMIN_KEY")
 if [ -n "${EXTRA_SERVER_ARGS:-}" ]; then
   read -r -a _extra <<< "$EXTRA_SERVER_ARGS"
@@ -112,12 +117,12 @@ trap cleanup EXIT
 trap 'exit 143' TERM INT
 fail() { echo "$(date -Is) $*" | tee "$RESULT_DIR/FAILED" >&2; exit 1; }
 wait_health() {  # port pid log
-  for _ in $(seq 1 720); do
+  for _ in $(seq 1 "${HEALTH_TRIES:-720}"); do
     curl -sf "http://localhost:$1/health" > /dev/null && return 0
     kill -0 "$2" 2>/dev/null || fail "process on port $1 died, see $3"
     sleep 5
   done
-  fail "port $1 not ready after 1 h, see $3"
+  fail "port $1 not ready after $((${HEALTH_TRIES:-720} * 5)) s, see $3"
 }
 
 find /sgl-workspace/aiter/aiter/jit/build -maxdepth 1 -name 'lock_*' -delete 2>/dev/null || true
